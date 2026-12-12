@@ -54,6 +54,9 @@ BaiserRSXRenderer is under the [Mozilla Public License 2.0](LICENSE).
 - [ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT), by sp00nznet and its contributors: the runtime the
   renderer plugs into.
 - [SDL3](https://github.com/libsdl-org/SDL) (zlib): the GPU API, window and input.
+- [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) (MIT), a recomp of Killzone 2: its patches to
+  ps3recomp showed how to do occlusion queries, write-back of only the render targets the SPUs read, and pipelines
+  loaded at start-up. Code comments name the patch behind each idea that is reused.
 - [PSL1GHT](https://github.com/ps3dev/PSL1GHT) (MIT): the RSX command writers and the `cgcomp` assembler used to write
   test scenes.
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s nv30 driver (MIT): a reference for the NV40 shader encoding and
