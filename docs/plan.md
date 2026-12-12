@@ -1,75 +1,197 @@
 # Plan
 
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
-order. File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
+order. There is no code yet.
+
+File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
+References under `port/` are to [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) at `1b95f51`.
 
 ## What ps3recomp's renderers lack
 
-ps3recomp walks the game's command buffer on a thread of its own (`cellGcmSys.c:2447`). The walk feeds one of three
-separate draw paths:
+ps3recomp walks the game's RSX command buffer (the FIFO) on a host thread, the frame-clock thread that
+`templates/project/main.cpp:204` starts. The walk itself is `gcm_rsx_process_fifo_unlocked` (`cellGcmSys.c:2447`).
+It feeds one of three separate draw paths:
 
-- **D3D12 (`rsx_d3d12_backend.c`):** the default on Windows. It uploads only a texture's first mip level and has no
+- **D3D12 (`rsx_d3d12_backend.c`):** the default on Windows. It uploads only a texture's first mip level. It has no
   polygon offset, depth bounds, user clip planes or point size. It waits for the GPU to finish at every flip.
-- **Live draw (`rsx_live_draw.c`):** a second D3D12 engine, off unless the `RSX_LIVE_DRAW` environment variable turns it on.
-- **The register-file draw engine (`rsx_draw_engine.c`):** used by the Vulkan and Metal backends.
+- **Live draw (`rsx_live_draw.c`):** a second, separate D3D12 engine. It is off unless the `RSX_LIVE_DRAW`
+  environment variable is set to 1.
+- **The register-file draw engine (`rsx_draw_engine.c`):** keeps its own copy of the RSX registers and builds draws
+  from them. The Vulkan and Metal backends use it.
 
-The table lists gaps in the register-file draw engine and in code that more than one path uses (the FIFO walk in
-`cellGcmSys.c`, the fragment-program translator, the texture decoder):
+The table lists gaps in the register-file draw engine, and in code that more than one path uses: the FIFO walk in
+`cellGcmSys.c`, the shader translators and the texture decoder.
 
 | Gap | Where | What it breaks |
 |---|---|---|
-| Shaders are translated to SPIR-V on the command-buffer thread, 20-150 ms each | `rsx_shader_spirv.cpp:17-18` | Stutter the first time each shader is used, such as on entering a new area |
-| Render targets are written back to the PS3's memory only when an RSX 2D transfer reads them or a draw samples one as a texture in another format | `rsx_draw_engine.c:1096`, `:1760`, `:1811` | Effects the SPUs (the Cell's co-processors) compute from a rendered image, such as post-processing and lighting, read stale bytes |
-| Occlusion queries always answer "visible" | `cellGcmSys.c:2383` | Lens flares, fades, and the culling a game does from query results |
+| glslang translates each generated HLSL shader to SPIR-V on the command-buffer thread, taking 20-150 ms per shader | `rsx_shader_spirv.cpp:17-18` | Stutter the first time each shader is used, such as on entering a new area |
+| Render targets are written back to the PS3's memory only in two cases: an RSX 2D transfer (NV3089) reads them, or a draw samples one as a texture in another format | `rsx_draw_engine.c:1096`, `:1760`, `:1811` | Effects that the SPUs (the Cell's co-processors) compute from a rendered image, such as post-processing and lighting, read stale bytes |
+| Occlusion queries always answer "visible" | `cellGcmSys.c:2383` | Lens flares, fades, and any culling a game does from query results |
 | Most render-target formats become RGBA8 | `rsx_draw_engine.c:700-708` | Precision and blending of 16-bit (R5G6B5, X1R5G5B5) and single-channel (B8) targets |
-| Textures: some formats are not decoded; no LOD bias and no anisotropic filtering; changes are found by hashing a sample of each texture's bytes, so a small write can go unseen for up to 8 frames | `rsx_texture_layout.c:61-96`, `rsx_draw_engine.c:1880`, `:1462-1497` | Missing or stale textures |
-| The fragment-program instructions LIT, DST, DP2A, RFL, TEXBEM and CAL/RET are not translated | `rsx_fp_decompiler.c:907-909`, `:1111-1119` | Missing effects in the programs that use them |
-| Every vertex is decoded on the CPU, for every draw | `rsx_draw_engine.c:2760-2850` | CPU time per draw |
+| Textures: some formats are not decoded. There is no LOD bias and no anisotropic filtering. Changes are found by hashing a sample of each texture's bytes, so in a texture over 16 KB a small write can go unseen for up to 8 frames | `rsx_texture_layout.c:61-96`, `rsx_draw_engine.c:1880`, `:1462-1497` | Missing or stale textures |
+| The fragment-program translator keeps the 16-bit (H) and 32-bit (R) registers apart, although on the RSX each H register is half of an R register. It also drops the third source's absolute-value flag and ignores destination precision | `rsx_fp_decompiler.c:397`, `:817` | Wrong results in programs that mix register sizes or rely on precision clamping |
+| The fragment-program instructions LIT, DST, DP2A, RFL, TEXBEM and CAL/RET are not translated. Loops run the wrong number of iterations | `rsx_fp_decompiler.c:889-899`, `:907-909`, `:1111-1119` | Missing or wrong effects in the programs that use them |
+| The CPU decodes every vertex, for every draw | `rsx_draw_engine.c:2760-2850` | CPU time per draw |
 | ps3recomp's host test scenes check only the centre pixel of the frame | `runtime/host/host_posix.c:1692-1700` | Regressions elsewhere in the frame go unseen |
 
-Project Pyrrhus (Killzone 2) fixes several of these on the live-draw path, in its own patches under `port/patches/`:
-occlusion queries, write-back of the targets the SPUs read, a pipeline cache loaded at start-up, and 2x internal
-resolution. Its notes also record a correction. Patch 6008 wrote back a target in RSX local memory, on the belief
-that Killzone 2's SPU post-processing read it. A later check found that the SPUs read only targets in main memory, so
-that write-back fed no reader and cost about 60 ms a frame. It is now off by default (`port/kz2/main.cpp:1163-1170`),
-and patch 6115 writes back the main-memory targets at each sync point instead. Write-back therefore has to follow
-what is actually read, target by target.
+Project Pyrrhus, a recomp of Killzone 2, fixes several of these on the live-draw path with its own patches under
+`port/patches/`:
+- occlusion queries;
+- write-back of the render targets the SPUs read;
+- a pipeline cache loaded at start-up;
+- 2x internal resolution.
 
-## How it is built
+A comment in its `main.cpp` records a cost. Writing back render targets in RSX local memory that nothing read cost
+about 60 ms of GPU waits per frame (`port/kz2/main.cpp:1163-1170`, patches 6008 and 6115). Write-back therefore has
+to follow what is actually read, target by target.
 
-- **SDL3's GPU API:** one backend covers Direct3D 12, Vulkan and Metal. Features the SDL3 API lacks are emulated:
-  - logic ops, by reading a copy of the target in the fragment shader;
-  - depth bounds, by a test in the fragment shader;
-  - separate stencil masks per face, by drawing front and back faces as two draws;
-  - point sizes on Direct3D 12, by drawing points as quads;
-  - occlusion counts, by a counter that the fragment shader increments.
-- **The window, present, post-processing, pipeline warm-up list and texture packs** work the same way as in
-  BaiserPortableRenderer.
-- **A small interface to ps3recomp.** It has to fit both ps3recomp versions in use: the one PSRecomp-AutoToolkits
-  pins (`e85647a`, v0.20.0) and the one Project Pyrrhus pins (`4e8f3ca`, v0.18.0, plus its patches). A port adds the
-  renderer with one patch to ps3recomp and a switch in its `main.cpp`.
+## Design
+
+### Where it attaches
+
+- **Raw RSX methods.** An RSX method is one command in the FIFO: a method number and its argument.
+  - ps3recomp keeps the command-buffer walk, JUMP/CALL and the semaphore waits.
+  - A new hook table passes the renderer every method the walk decodes, in FIFO order. It also tells the renderer
+    of each flip and display-buffer change, and calls it before each label and report write.
+  - The hook table also reports writes that ps3recomp makes to the PS3's memory on the game's behalf, such as SPU DMA.
+    Writes by the PPU (the main CPU) are found through ps3recomp's page-write tracking (see "Correct by default").
+  - The renderer keeps its own register file: a copy of every RSX register's last written value. A copy of
+    ps3recomp's `rsx_dispatch.c` (MIT) can be its starting point.
+  - ps3recomp's own backend interface (`rsx_draw_backend`, 40 callbacks) is not used, for three reasons:
+    - its layout differs between ps3recomp versions;
+    - it passes HLSL that ps3recomp generated, not the game's shader microcode;
+    - it has no labels, reports or occlusion queries.
+- **A patch set, not a fork.** The changes to ps3recomp are a small set of patches kept in this repository.
+  - A port applies them only when it selects this renderer. They target the ps3recomp commit that
+    PSRecomp-AutoToolkits pins (`e85647a`).
+  - The patches are refreshed when that pin moves.
+  - The core patch adds the hook table to `cellGcmSys.c`.
+  - The 2D engines move to the renderer, so render targets can stay on the GPU. These are NV3062 and NV309E (the
+    linear and swizzled destination surfaces), NV308A (image data written inline in the FIFO), NV3089 (scaled image
+    copy) and NV0039 (memory copy). In ps3recomp the 2D engines copy on the CPU, and NV0039 is not implemented: the
+    walk only logs it.
+- **SDL2.** On Linux and macOS, ps3recomp uses SDL2 for pads (cellPad) and audio (cellAudio). On Windows it does not
+  use SDL2. SDL3 replaces SDL2 there once the renderer runs on Linux and macOS.
+
+### SDL3's GPU API
+
+One backend, SDL3's GPU API, covers Direct3D 12, Vulkan and Metal. SDL3 gives no access to the native Direct3D 12,
+Vulkan or Metal objects underneath, so the renderer cannot fall back to the native API for a missing feature. Each
+missing feature is emulated with what SDL3's GPU API offers:
+
+| Missing in SDL3 | Emulation |
+|---|---|
+| Occlusion queries. Graphics shaders can't write to storage buffers or textures, so a fragment shader can't count either | An extra R32_FLOAT colour target with additive blending while a query is active. The renderer sums it when the game reads the report. Tested on Direct3D 12: the count is exact. |
+| Logic ops | The fragment shader reads a copy of the target. Only draws that enable a logic op pay for the copy. |
+| Depth bounds | The fragment shader tests a copy of the depth buffer. |
+| Separate stencil masks for front and back faces | Front and back faces are drawn as two draws. |
+| Point size on Direct3D 12 | Points are drawn as quads. |
+| Primitive restart | Strips are split on the CPU, or converted to lists. |
+| GPU copy between a buffer and a texture | A compute shader does the copy. |
+| The base vertex in the shader's vertex ID | The base vertex is passed in a uniform, and draws use a first vertex of 0. |
+| A pipeline cache | The renderer caches the translated shader bytecode, and creates the pipelines a game needs at start-up. |
+
+Every RSX surface and texture format has an SDL3 format on Direct3D 12 and Vulkan, with 2x and 4x MSAA. This was
+tested with one GPU vendor's drivers only. D24S8 falls back to D32S8 where a driver lacks it. The RSX's 24-bit float
+depth is stored as D32 and converted on write-back.
+
+### Correct by default
+
+- Render targets are written back to the PS3's memory wherever something outside the GPU can read them. A target
+  is loaded from the PS3's memory when the game wrote that memory after the renderer last did.
+- A label or report reaches the PS3's memory only after the GPU work submitted before it has finished.
+- Speed comes from two things, not from settings that turn correctness off:
+  - ps3recomp's page-write tracking (`runtime/memory/vm_watch.h`, off unless `PS3RECOMP_VM_WRITE_WATCH=1`);
+  - writing back only where a reader can exist. Reads can't be observed, only writes, so the starting rule is:
+    - targets in main memory are written back at each label or report write, where the PPU and SPUs can look;
+    - targets in RSX local memory are written back when a known reader appears: a 2D transfer, an NV0039 copy, or a
+      texture that samples the target in another format.
+- Vertex data stays big-endian and in the PS3's formats. The vertex shader decodes it.
+
+### Shaders
+
+- **New translators.** A new decoder turns the game's vertex and fragment programs into a small intermediate form,
+  and one emitter writes host shaders from it. ps3recomp's translators (MIT) are read as a reference; their code is
+  not used.
+  - Reason: ps3recomp's translators decode and print HLSL in one pass, and later features are patched into the
+    generated text.
+- **RSX rules the translators follow:**
+  - Each H register is half of an R register.
+  - Each instruction can have its own precision (fp32, fp16, fx12, fx9).
+  - A bit in the SHADER_CONTROL register (0x40) selects whether the colour outputs come from R registers (R0, R2,
+    R3, R4) or H registers (H0, H4, H6, H8). Depth comes from R1.z.
+  - A fixed epilogue, code appended to every vertex program, maps its output to the host's clip space and depth
+    range.
+- **Constants.** A fragment program carries its constants inside its microcode. The renderer puts them in a buffer
+  and leaves them out of the program's hash, so a constant change never forces a recompile.
+- **Compiling never blocks drawing.** Programs compile off the command-buffer thread. Until a program is ready, an
+  interpreter shader draws with it: one generic shader that runs the program's microcode. Compiled shaders go into
+  a disk cache.
+
+### Window and extras
+
+The window, present, post-processing, pipeline warm-up list and texture packs work as in
+[BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer).
+
+## Testing without a game
+
+The renderer is built and tested without any game first:
+
+- **A replay host:** a small program that feeds the renderer RSX methods and memory blocks recorded in files. The
+  renderer can record the methods and memory of the frames it draws in the same file format.
+- **ps3recomp's synthetic host scenes,** built for Windows and run through this renderer. About twenty scenes cover
+  textures, MRT, depth, mipmaps, cube maps, float targets and more.
+- **New synthetic scenes** written with PSL1GHT's RSX command writers (MIT), which build and run on a PC. Their
+  shaders come from PSL1GHT's `cgcomp -a`, which assembles NV40 programs without NVIDIA's Cg library. These are the
+  only test inputs that can go into this repository and its CI, because they hold no game data.
+- **Golden images:** each test has a reference image and hash, and a tolerance. A failing test writes a difference
+  image. A second run checks that the output repeats.
+
+A developer's RPCS3 captures of games they own can check the command stream locally. They never go into this
+repository. They aren't complete frames: they lack the vertex-program constants, the label and report memory, and
+the render targets' contents at the start of the frame.
 
 ## Order of the work
 
-1. **Skeleton.** The library, the SDL3 device, the window and present. The hook into ps3recomp's command-buffer walk.
-   Clears and flips. Golden-image tests of ps3recomp's synthetic host scenes, replacing the single centre-pixel check.
-2. **Render targets.** Tracked by memory range, kept in their own formats (one colour format for all targets of an MRT
-   set, as the RSX's single surface-format register has it), with the depth formats. Written back to the PS3's memory when the CPU, an SPU or a DMA
-   transfer reads them, and only then.
-3. **Programs.** The vertex and fragment programs are translated off the command-buffer thread, with a fallback until
-   they are ready. A disk cache of translated programs, and a per-game list of the pipelines to build at start-up.
-4. **Textures.** Every format, swizzled and tiled layouts, LOD bias and anisotropic filtering. Changes are found by
-   tracking writes to texture memory, not by hashing.
-5. **Vertex data** is read in the vertex shader instead of on the CPU.
-6. **Occlusion queries** and conditional rendering.
-7. **Enhancements.** Internal resolution, MSAA, texture packs.
-
-After each step, Killzone 2's scenes in Project Pyrrhus are compared with ps3recomp's live-draw renderer and with
-RPCS3.
+1. **Skeleton.**
+   - The library, the SDL3 device, the window and present.
+   - The hook-table patch, clears and flips.
+   - The replay host and the golden-image runner.
+   - ps3recomp's host scenes running on Windows.
+2. **Render targets and memory.**
+   - Targets tracked by memory range, in their own formats.
+   - Write-back and loading driven by the page-write tracking.
+   - The 2D engines and NV0039 on the GPU.
+   - Labels and reports written after the GPU work before them completes.
+3. **Shaders.** The decoder, the intermediate form, the emitter, the interpreter fallback and the disk cache.
+4. **Textures.**
+   - Every format, with swizzled and tiled layouts.
+   - LOD bias and anisotropic filtering.
+   - Changes found by tracking writes rather than by hashing.
+5. **Vertex data** read in the vertex shader.
+6. **Occlusion queries** with the blend counter, and conditional rendering.
+7. **A first game.** Project Pyrrhus (Killzone 2), compared with ps3recomp's live-draw renderer and with RPCS3.
+8. **Enhancements.** Internal resolution, MSAA, texture packs.
 
 ## Open questions
 
-- Use ps3recomp's vertex- and fragment-program translators (MIT), or write new ones?
-- Compile shaders for Direct3D 12 at run time with DXC, or convert them from SPIR-V with SDL_shadercross?
-- Where this renderer reuses ideas from Project Pyrrhus's own fixes (its patches under `port/patches/`), how are they
-  best credited?
+- Do games read RSX local-memory targets from the PPU or SPUs without a label or a transfer first? If so, the
+  write-back rule above misses them, and the renderer needs a way to see those reads, such as read-protecting the
+  pages of local-memory targets.
+- Shader output: should one emitter write both DXIL (through DXC) for Direct3D 12 and SPIR-V for Vulkan, or write one
+  form and convert it with SDL_shadercross?
+- Facts that only real hardware can settle:
+  - the anti-aliasing sample positions;
+  - the rounding of 24-bit float depth;
+  - the swizzle unit for texels wider than 4 bytes;
+  - the tiled-memory address layout.
+
+  Until the sample positions are known, the first version draws anti-aliased surfaces supersampled, one pixel per
+  sample, instead of with host MSAA.
+- CI without a GPU: does SDL3 run on WARP (Direct3D 12's software device) or lavapipe (Mesa's software Vulkan)?
+- How should ideas taken from Project Pyrrhus's patches be credited?
+
+## Copied third-party code
+
+Tables copied from Mesa's nv30 driver (MIT) go in their own files, with the MIT notice and the Mesa commit they came
+from. RPCS3 (GPL-2.0) is read for design only; none of its code is copied.

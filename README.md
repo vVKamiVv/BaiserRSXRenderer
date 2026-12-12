@@ -9,38 +9,43 @@ RSX) to draw, on Direct3D 12, Vulkan or Metal through SDL3's GPU API. It is the 
 > this renderer is meant to close, how it is to be built, and the order of the work.
 
 **No game data is in this repository.** The renderer only draws the commands a recompiled game sends it at run time.
-Its tests are not to use any game files.
+Its tests use no game files.
 
 ## Where it sits
 
-ps3recomp keeps everything up to the graphics chip:
+ps3recomp keeps the work that happens before the graphics chip:
 - the game's cellGcm library calls;
 - the walk of the game's RSX command buffer (the FIFO);
 - the labels and semaphores the game waits on.
 
-The renderer receives every RSX method (a command that sets one RSX register) that this walk decodes, and handles
-the rest:
+The renderer receives every RSX method (one FIFO command: a method number and its argument) that this walk decodes,
+and handles the rest:
 - render targets, and keeping them in step with the PS3's memory;
 - textures;
 - the game's own vertex and fragment programs, translated into shaders for the host GPU;
 - occlusion queries;
 - presenting the frame.
 
-A port (a game's recomp project) selects this renderer the same way it selects ps3recomp's built-in ones: in its
-`main.cpp`, through three functions: init, present and message pump.
+This repository holds a small set of patches for ps3recomp. They add a hook table that passes the renderer those
+methods. A port (a game's recomp project) applies the patches and selects this renderer in its `main.cpp`. Ports
+that don't select the renderer keep ps3recomp unchanged.
 
 The renderer is to be offered to [PSRecomp-AutoToolkits](https://github.com/Vorlain/PSRecomp-AutoToolkits), whose
 PS3 toolkit builds on ps3recomp.
 
-## Test game
+## Testing
 
-[Project Pyrrhus](https://github.com/undecuple/project-pyrrhus), a recomp of Killzone 2, is the first test game. Its
-frames are compared with two references:
-- ps3recomp's live-draw renderer, which Project Pyrrhus uses today;
-- RPCS3 running the same scenes.
+The renderer is built and tested without any game first:
+- recorded RSX command streams, replayed by a small host program;
+- ps3recomp's synthetic test scenes;
+- new synthetic scenes written with PSL1GHT's command writers.
 
-Neither reference is pixel-exact, so the comparison looks for large differences, not exact matches. The game files
-come from the tester's own copy of the game. None are in this repository, and its tests are never to need them.
+Each test compares the frame with a stored reference image.
+
+[Project Pyrrhus](https://github.com/undecuple/project-pyrrhus), a recomp of Killzone 2, comes after that, as the
+first game. Its frames are compared with ps3recomp's live-draw renderer and with RPCS3. Neither reference is
+pixel-exact, so that comparison looks for large differences. The game files come from the tester's own copy of the
+game. None are in this repository, and the tests in it never need them.
 
 ## Licence and credits
 
@@ -49,5 +54,9 @@ BaiserRSXRenderer is under the [Mozilla Public License 2.0](LICENSE).
 - [ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT), by sp00nznet and its contributors: the runtime the
   renderer plugs into.
 - [SDL3](https://github.com/libsdl-org/SDL) (zlib): the GPU API, window and input.
+- [PSL1GHT](https://github.com/ps3dev/PSL1GHT) (MIT): the RSX command writers and the `cgcomp` assembler used to write
+  test scenes.
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s nv30 driver (MIT): a reference for the NV40 shader encoding and
+  formats. Any table copied from it keeps its MIT notice.
 - [RPCS3](https://github.com/RPCS3/rpcs3) (GPL-2.0) is read only to see how its renderer solves the same problems.
   None of its code is used here.
