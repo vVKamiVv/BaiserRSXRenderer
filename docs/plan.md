@@ -42,7 +42,8 @@ Project Pyrrhus, a recomp of Killzone 2, fixes several of these on the live-draw
 - 2x internal resolution.
 
 A comment in its `main.cpp` records a cost. Writing back render targets in RSX local memory that nothing read cost
-about 60 ms of GPU waits per frame (`port/kz2/main.cpp:1163-1170`, patches 6008 and 6115). Write-back therefore has
+about 60 ms of GPU waits per frame (`port/kz2/main.cpp:1164-1169`). That write-back came from patch 6008. A diagnostic
+in patch 2084 then showed that the SPUs read only two main-memory surfaces. Write-back therefore has
 to follow what is actually read, target by target.
 
 ## Design
@@ -92,8 +93,13 @@ missing feature is emulated with what SDL3's GPU API offers:
 | A pipeline cache | The renderer caches the translated shader bytecode, and creates the pipelines a game needs at start-up. |
 
 Every RSX surface and texture format has an SDL3 format on Direct3D 12 and Vulkan, with 2x and 4x MSAA. This was
-tested with one GPU vendor's drivers only. D24S8 falls back to D32S8 where a driver lacks it. The RSX's 24-bit float
-depth is stored as D32 and converted on write-back.
+tested with one GPU vendor's drivers and with both software devices. D24S8 falls back to D32S8 where a driver lacks
+it. The RSX's 24-bit float depth is stored as D32 and converted on write-back (see "Hardware facts").
+
+**CI without a GPU works.** SDL3 ran the format checks, pipeline creation and the occlusion count on both software
+devices, with exact counts:
+- WARP, Direct3D 12's software device, which SDL3 takes as adapter 0 on a machine with no GPU;
+- lavapipe, Mesa's software Vulkan. It has no 2x MSAA, only 4x.
 
 ### Correct by default
 
@@ -105,7 +111,18 @@ depth is stored as D32 and converted on write-back.
   - writing back only where a reader can exist. Reads can't be observed, only writes, so the starting rule is:
     - targets in main memory are written back at each label or report write, where the PPU and SPUs can look;
     - targets in RSX local memory are written back when a known reader appears: a 2D transfer, an NV0039 copy, or a
-      texture that samples the target in another format.
+      texture that samples the target in another format;
+    - local colour targets of 64x64 pixels or fewer are also written back at labels, in the same deferred batch as
+      the main-memory targets.
+
+    Games bear this out. In Killzone 2 and 3, inFAMOUS 2, Uncharted 2 and MLB 16 (RPCS3 issue #19845), the PPU and
+    SPUs read render targets only once the RSX has put them in main memory. It draws there, or copies a target there
+    before the semaphore. The one possible exception is small: inFAMOUS 2's port says the game reads a 20x11
+    luminance target "from VRAM" with the CPU, though its address isn't recorded.
+    Homebrew can also read local targets from the PPU (RPCS3 issue #20212).
+  - An opt-in check mode catches reads that the rule misses. At each sync point it makes local targets inaccessible,
+    and any CPU or SPU read then faults and is logged. It costs nothing when off. It needs a second, unprotected
+    view of guest memory for the renderer's own reads, which ps3recomp doesn't have yet.
 - Vertex data stays big-endian and in the PS3's formats. The vertex shader decodes it.
 
 ### Shaders
@@ -122,6 +139,23 @@ depth is stored as D32 and converted on write-back.
     R3, R4) or H registers (H0, H4, H6, H8). Depth comes from R1.z.
   - A fixed epilogue, code appended to every vertex program, maps its output to the host's clip space and depth
     range.
+  - The vertex program's EXP and LOG write vectors, not one value repeated in every lane. This was confirmed on a
+    real RSX across 4479 cases (RPCS3 issue #19778) and agrees with NVIDIA's NV_vertex_program2 spec. RCC keeps
+    the sign of its input.
+  - Condition codes start as EQ and update only in the lanes an instruction writes. A branch is taken when any
+    lane passes, not only lane 0 as in ps3recomp.
+- **Output form.** The emitter writes HLSL 2021, with SDL3's register spaces and Vulkan's binding attributes written
+  in.
+  - DXC, loaded as a library rather than run as a program, compiles it to DXIL for Direct3D 12 and to SPIR-V for
+    Vulkan. A typical fragment shader takes about 10-17 ms; running `dxc.exe` once per shader is slower.
+  - Metal, later, gets MSL from that SPIR-V through SPIRV-Cross.
+  - DXC no longer needs `dxil.dll` to sign DXIL.
+  - The Windows SDK's DXC can't produce SPIR-V. The Vulkan path needs DXC's GitHub release build or the Vulkan
+    SDK's.
+  - SDL_shadercross isn't used at run time. It has no releases yet, and its HLSL-to-DXIL path runs DXC twice.
+- **NaN checks are explicit operations** in the intermediate form, lowered to `isnan()` or integer bit tests. DXC's
+  default fast math deletes `x == x` self-compares. ps3recomp's NaN cleanup of fragment outputs is one of these, so
+  it does nothing.
 - **Constants.** A fragment program carries its constants inside its microcode. The renderer puts them in a buffer
   and leaves them out of the program's hash, so a constant change never forces a recompile.
 - **Compiling never blocks drawing.** Programs compile off the command-buffer thread. Until a program is ready, an
@@ -173,22 +207,29 @@ the render targets' contents at the start of the frame.
 7. **A first game.** Project Pyrrhus (Killzone 2), compared with ps3recomp's live-draw renderer and with RPCS3.
 8. **Enhancements.** Internal resolution, MSAA, texture packs.
 
+## Hardware facts
+
+These come from hardware results that RPCS3 contributors recorded on a real PS3 and posted on GitHub, or from games
+that a change fixed. Each rule lives in one function with a test pinned to the current answer, so a later hardware
+test changes one place.
+
+| Fact | Default | Evidence |
+|---|---|---|
+| 24-bit float depth | E8M16 with bias 127, the fp32 bits shifted right by 7. Values above 1 are stored; the clear value is stored as written. | Hardware readback (RPCS3 issue #19726, fixed in PR #19758) |
+| Swizzle unit for texels wider than 4 bytes | 4-byte words. ps3recomp swizzles whole texels, which is wrong. | RPCS3 PR #18627 fixed three games with it |
+| Tiled main memory | RPCS3's address formula, which ps3recomp's `rsx_tile_address` also matches. The bank comes from bits 4-5 of the tile word. | A hardware dump at pitch 8192, banks 0-3 (RPCS3 PR #19785, PR #20071) |
+| Anti-aliasing sample positions | Unknown. Anti-aliased surfaces are drawn supersampled, one pixel per sample, instead of with host MSAA. The positions go in one table. | None recorded |
+
 ## Open questions
 
-- Do games read RSX local-memory targets from the PPU or SPUs without a label or a transfer first? If so, the
-  write-back rule above misses them, and the renderer needs a way to see those reads, such as read-protecting the
-  pages of local-memory targets.
-- Shader output: should one emitter write both DXIL (through DXC) for Direct3D 12 and SPIR-V for Vulkan, or write one
-  form and convert it with SDL_shadercross?
-- Facts that only real hardware can settle:
-  - the anti-aliasing sample positions;
-  - the rounding of 24-bit float depth;
-  - the swizzle unit for texels wider than 4 bytes;
-  - the tiled-memory address layout.
+- Hardware facts still untested:
+  - whether 24-bit float depth rounds or truncates (a write of z = 0.1 tells them apart);
+  - tiled memory at other pitches, in local memory, and with compression;
+  - swizzled render targets with texels wider than 4 bytes;
+  - two condition-code bits of the vertex program (bits 14 and 29), named only by envytools and Mesa's usage;
+  - the anti-aliasing sample positions.
 
-  Until the sample positions are known, the first version draws anti-aliased surfaces supersampled, one pixel per
-  sample, instead of with host MSAA.
-- CI without a GPU: does SDL3 run on WARP (Direct3D 12's software device) or lavapipe (Mesa's software Vulkan)?
+  A PSL1GHT test program can cover these. It runs in RPCS3 now, and once on a PS3 when one is available.
 - How should ideas taken from Project Pyrrhus's patches be credited?
 
 ## Copied third-party code
