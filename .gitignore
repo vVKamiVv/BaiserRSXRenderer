@@ -1,0 +1,10 @@
+# Allow-list: the game's files (games/), build output and local notes share this folder.
+# A new file stays untracked until it is allowed here.
+*
+!.gitignore
+!.gitattributes
+!LICENSE
+!README.md
+!CHANGELOG.md
+!docs/
+!docs/**
