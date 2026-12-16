@@ -1,13 +1,16 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * The renderer core: the hook table, the register file, render targets, clears, flips, present and readback.
+ * The renderer core: the hook table, the register file, render targets and their guest memory, clears, flips,
+ * present and readback.
  *
- * Step 1 of docs/plan.md. Every colour target is held as RGBA8 and nothing is written back to guest memory yet;
- * both come with step 2 (render targets and memory).
+ * Render targets follow docs/plan.md, "Correct by default": each is held in its own format (surface.h), loaded from
+ * guest memory when it is new or something else wrote that memory, and written back wherever something outside the
+ * GPU can read it.
  */
 #include "brr/brr.h"
 #include "brr/capture.h"
 #include "rsx_dispatch.h"
+#include "surface.h"
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -21,6 +24,9 @@
 #define BRR_MAX_DISPLAY_DIM 4096u
 /* Surfaces are at most 4096x4096 on the RSX, and an antialiased one is held at up to twice that per axis. */
 #define BRR_MAX_TARGET_DIM 8192u
+/* Local colour targets this small are written back at every label too (docs/plan.md, "Correct by default"). */
+#define BRR_SMALL_TARGET 4096u
+#define BRR_MAX_PAINT 8 /* one per host texture format surface.h uses */
 
 /* NV4097 registers read here that rsx_dispatch has no getter for. */
 #define REG_SURFACE_FORMAT 0x0208
@@ -34,8 +40,16 @@
 #define REG_SCISSOR_V      0x08C4
 
 typedef struct target {
-    uint32_t location, offset, pitch, width, height;
+    uint32_t location, offset, pitch, width, height; /* width and height in samples for an antialiased surface */
+    const brr_surface_format* fmt;
     SDL_GPUTexture* tex;
+    /* What the GPU drew that guest memory doesn't have yet: [dx0, dx1) x [dy0, dy1), none while dx1 is 0. */
+    uint32_t dx0, dy0, dx1, dy1;
+    /* Guest memory as the renderer last saw it, one hash per row; valid while `known`. */
+    uint64_t* rows;
+    int known;
+    uint64_t epoch; /* the page-write watch's epoch for that look, or 0 */
+    int stale;      /* something may have written the memory since the look, whatever the epoch says */
 } target;
 
 typedef struct display_buffer {
@@ -47,13 +61,17 @@ struct brr {
     rsx_dispatch* rsx;
     brr_guest_fn guest;
     void* guest_user;
+    brr_watch_fn watch;
+    brr_clean_since_fn clean_since;
 
     int sdl_video; /* SDL_INIT_VIDEO taken, to give back */
     SDL_GPUDevice* dev;
     SDL_Window* win;
     int win_claimed;
     SDL_GPUCommandBuffer* cmd; /* open command buffer, or NULL */
-    SDL_GPUTexture* paint;     /* 1x1 colour, cleared and blitted for clears smaller than the target */
+    /* 1x1 textures, one per format, cleared and blitted for clears smaller than the target */
+    SDL_GPUTexture* paint[BRR_MAX_PAINT];
+    SDL_GPUTextureFormat paint_fmt[BRR_MAX_PAINT];
 
     target targets[BRR_MAX_TARGETS];
     uint32_t ntargets;
@@ -95,9 +113,9 @@ static void record(brr* r, uint32_t type, const uint32_t* words, uint32_t nwords
 }
 
 /* Guest memory, recorded when a capture is being made. */
-static const uint8_t* guest_bytes(brr* r, uint32_t location, uint32_t offset, uint32_t size)
+static uint8_t* guest_bytes(brr* r, uint32_t location, uint32_t offset, uint32_t size)
 {
-    const uint8_t* p = r->guest ? r->guest(r->guest_user, location, offset, size) : NULL;
+    uint8_t* p = r->guest ? r->guest(r->guest_user, location, offset, size) : NULL;
     if (p && r->cap) {
         const uint32_t w[2] = {location, offset};
         record(r, BRR_REC_MEMORY, w, 2, p, size);
@@ -128,13 +146,18 @@ static void submit_and_wait(brr* r)
     }
 }
 
-static SDL_GPUTexture* new_texture(brr* r, uint32_t w, uint32_t h)
+static SDL_GPUTexture* new_texture(brr* r, SDL_GPUTextureFormat format, uint32_t w, uint32_t h)
 {
+    const SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    if (!SDL_GPUTextureSupportsFormat(r->dev, format, SDL_GPU_TEXTURETYPE_2D, usage)) {
+        SDL_SetError("texture format %d is not a colour target on this GPU", (int)format);
+        return NULL;
+    }
     SDL_GPUTextureCreateInfo ci;
     SDL_zero(ci);
     ci.type = SDL_GPU_TEXTURETYPE_2D;
-    ci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    ci.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    ci.format = format;
+    ci.usage = usage;
     ci.width = w;
     ci.height = h;
     ci.layer_count_or_depth = 1;
@@ -187,6 +210,225 @@ static void blit(brr* r, SDL_GPUTexture* src, uint32_t sx, uint32_t sy, uint32_t
 
 /* ---- render targets ------------------------------------------------------------------------------------------ */
 
+static uint32_t row_bytes(const target* t) { return t->width * t->fmt->bpp; }
+
+static uint64_t span_of(uint32_t pitch, uint32_t rbytes, uint32_t rows)
+{
+    return rows ? (uint64_t)pitch * (rows - 1u) + rbytes : 0;
+}
+
+static uint64_t target_span(const target* t) { return span_of(t->pitch, row_bytes(t), t->height); }
+
+/* Rows [y0, y0 + rows) of the target's guest memory, from pixel 0 of row y0, or NULL where that memory is not mapped
+ * or the target's rows would overlap. `look` records the read in a capture: every read whose bytes the renderer uses
+ * is one, so replay finds the same bytes; a pointer that is only written through is not. */
+static uint8_t* target_mem(brr* r, const target* t, uint32_t y0, uint32_t rows, int look)
+{
+    const uint32_t rb = row_bytes(t);
+    if (!rows || t->pitch < rb || (uint64_t)t->offset + target_span(t) > 0x100000000ull) return NULL;
+    const uint32_t off = t->offset + y0 * t->pitch, size = (uint32_t)span_of(t->pitch, rb, rows);
+    if (look) return guest_bytes(r, t->location, off, size);
+    return r->guest ? r->guest(r->guest_user, t->location, off, size) : NULL;
+}
+
+static uint64_t watch_target(brr* r, const target* t)
+{
+    const uint64_t span = target_span(t);
+    return r->watch && span <= 0xFFFFFFFFu ? r->watch(r->guest_user, t->location, t->offset, (uint32_t)span) : 0;
+}
+
+static int target_clean(brr* r, const target* t)
+{
+    return t->epoch && r->clean_since &&
+           r->clean_since(r->guest_user, t->location, t->offset, (uint32_t)target_span(t), t->epoch);
+}
+
+/* Guest memory into pixels [x0, x1) of rows [y0, y1). `mem` is pixel (x0, y0), with rows the target's pitch apart. */
+static void upload_rect(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    const uint32_t w = x1 - x0, h = y1 - y0, bpp = t->fmt->bpp;
+    SDL_GPUTransferBufferCreateInfo ti;
+    SDL_zero(ti);
+    ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    ti.size = SDL_max(w * h * bpp, 4u); /* at most 8192 x 8192 x 16 bytes; SDL takes no less than 4 */
+    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(r->dev, &ti);
+    uint8_t* dst = tb ? (uint8_t*)SDL_MapGPUTransferBuffer(r->dev, tb, false) : NULL;
+    if (!dst) {
+        fprintf(stderr, "[brr] render target upload %ux%u: %s\n", w, h, SDL_GetError());
+        if (tb) SDL_ReleaseGPUTransferBuffer(r->dev, tb);
+        return;
+    }
+    for (uint32_t y = 0; y < h; y++)
+        brr_mem_to_host(t->fmt, mem + (size_t)y * t->pitch, dst + (size_t)y * w * bpp, w);
+    SDL_UnmapGPUTransferBuffer(r->dev, tb);
+    SDL_GPUCopyPass* cp = cmd(r) ? SDL_BeginGPUCopyPass(cmd(r)) : NULL;
+    if (cp) {
+        SDL_GPUTextureTransferInfo src;
+        SDL_GPUTextureRegion region;
+        SDL_zero(src);
+        SDL_zero(region);
+        src.transfer_buffer = tb;
+        src.pixels_per_row = w;
+        src.rows_per_layer = h;
+        region.texture = t->tex;
+        region.x = x0;
+        region.y = y0;
+        region.w = w;
+        region.h = h;
+        region.d = 1;
+        SDL_UploadToGPUTexture(cp, &src, &region, false);
+        SDL_EndGPUCopyPass(cp);
+    }
+    SDL_ReleaseGPUTransferBuffer(r->dev, tb);
+}
+
+/* Remember rows [y0, y1) of guest memory as they are now; `mem` is row y0. */
+static void remember(target* t, const uint8_t* mem, uint32_t y0, uint32_t y1)
+{
+    for (uint32_t y = y0; y < y1; y++) t->rows[y] = brr_hash(mem + (size_t)(y - y0) * t->pitch, row_bytes(t));
+}
+
+/* The whole target from guest memory, or cleared to 0 where its memory is not mapped. */
+static void load_target(brr* r, target* t)
+{
+    t->epoch = watch_target(r, t); /* before the read: a write after it is a later epoch */
+    const uint8_t* mem = target_mem(r, t, 0, t->height, 1);
+    t->known = mem != NULL;
+    if (!mem) {
+        clear_texture(r, t->tex, argb_to_fcolor(0));
+        return;
+    }
+    upload_rect(r, t, mem, 0, 0, t->width, t->height);
+    remember(t, mem, 0, t->height);
+}
+
+/* Rows of guest memory that something else wrote since the renderer last looked are loaded into the target. The
+ * page-write watch, when there is one, skips the look while nothing has written the target's pages; without it,
+ * every check hashes the target's memory, and a capture records all of it.
+ * shortcut: a row is the unit, so a row the GPU drew into and the game also wrote comes from memory whole; per-page
+ * epochs from the watch would narrow that if a game shows it. */
+static void validate(brr* r, target* t)
+{
+    if (!t->known || (!t->stale && target_clean(r, t))) return;
+    t->epoch = watch_target(r, t);
+    t->stale = 0;
+    const uint8_t* mem = target_mem(r, t, 0, t->height, 1);
+    if (!mem) return;
+    const uint32_t rb = row_bytes(t);
+    uint32_t run = UINT32_MAX;
+    for (uint32_t y = 0; y <= t->height; y++) {
+        int changed = 0;
+        if (y < t->height) {
+            const uint64_t h = brr_hash(mem + (size_t)y * t->pitch, rb);
+            changed = h != t->rows[y];
+            t->rows[y] = h;
+        }
+        if (changed && run == UINT32_MAX) run = y;
+        if (!changed && run != UINT32_MAX) {
+            upload_rect(r, t, mem + (size_t)run * t->pitch, 0, run, t->width, y);
+            run = UINT32_MAX;
+        }
+    }
+}
+
+/* What the GPU drew into each of `ts` that guest memory doesn't have yet, written back in one batch. When anything
+ * was written, the GPU is idle afterwards. */
+static void write_back(brr* r, target* const* ts, uint32_t n)
+{
+    SDL_GPUTransferBuffer* tbs[BRR_MAX_TARGETS] = {NULL};
+    SDL_GPUCopyPass* cp = NULL;
+    uint32_t pending = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const target* t = ts[i];
+        if (!t->dx1 || !target_mem(r, t, 0, t->height, 0)) continue;
+        if (!cp) cp = cmd(r) ? SDL_BeginGPUCopyPass(cmd(r)) : NULL;
+        if (!cp) break;
+        const uint32_t w = t->dx1 - t->dx0, h = t->dy1 - t->dy0;
+        SDL_GPUTransferBufferCreateInfo ti;
+        SDL_zero(ti);
+        ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+        ti.size = SDL_max(w * h * t->fmt->bpp, 4u);
+        tbs[i] = SDL_CreateGPUTransferBuffer(r->dev, &ti);
+        if (!tbs[i]) {
+            fprintf(stderr, "[brr] render target write-back %ux%u: %s\n", w, h, SDL_GetError());
+            continue;
+        }
+        SDL_GPUTextureRegion region;
+        SDL_GPUTextureTransferInfo dst;
+        SDL_zero(region);
+        SDL_zero(dst);
+        region.texture = t->tex;
+        region.x = t->dx0;
+        region.y = t->dy0;
+        region.w = w;
+        region.h = h;
+        region.d = 1;
+        dst.transfer_buffer = tbs[i];
+        dst.pixels_per_row = w;
+        dst.rows_per_layer = h;
+        SDL_DownloadFromGPUTexture(cp, &region, &dst);
+        pending++;
+    }
+    if (cp) SDL_EndGPUCopyPass(cp);
+    if (!pending) return;
+    submit(r);
+    SDL_WaitForGPUIdle(r->dev);
+    for (uint32_t i = 0; i < n; i++) {
+        if (!tbs[i]) continue;
+        target* t = ts[i];
+        const uint32_t w = t->dx1 - t->dx0, h = t->dy1 - t->dy0, bpp = t->fmt->bpp;
+        uint8_t* mem = target_mem(r, t, 0, t->height, 0);
+        const uint8_t* src = (const uint8_t*)SDL_MapGPUTransferBuffer(r->dev, tbs[i], false);
+        if (mem && src) {
+            for (uint32_t y = 0; y < h; y++)
+                brr_host_to_mem(t->fmt, src + (size_t)y * w * bpp,
+                                mem + (size_t)(t->dy0 + y) * t->pitch + (size_t)t->dx0 * bpp, w);
+            /* The watch sees the renderer's own write too, so it starts again after it. If something else wrote
+             * the target since the last look, the next validate looks anyway. */
+            const int was_clean = target_clean(r, t);
+            t->epoch = watch_target(r, t);
+            t->stale |= !was_clean;
+            if (t->known) {
+                remember(t, mem + (size_t)t->dy0 * t->pitch, t->dy0, t->dy1);
+            } else {
+                remember(t, mem, 0, t->height);
+                t->known = 1;
+            }
+            t->dx0 = t->dy0 = t->dx1 = t->dy1 = 0;
+        }
+        if (src) SDL_UnmapGPUTransferBuffer(r->dev, tbs[i]);
+        SDL_ReleaseGPUTransferBuffer(r->dev, tbs[i]);
+    }
+}
+
+static void drop_target(brr* r, target* t)
+{
+    SDL_ReleaseGPUTexture(r->dev, t->tex);
+    free(t->rows);
+    *t = r->targets[--r->ntargets];
+}
+
+static int overlaps(const target* t, uint32_t location, uint32_t offset, uint64_t size)
+{
+    return t->location == location && (uint64_t)t->offset < (uint64_t)offset + size &&
+           (uint64_t)offset < (uint64_t)t->offset + target_span(t);
+}
+
+/* Write back the targets over [offset, offset + size), so guest memory there holds what the GPU drew. With `drop`,
+ * they are dropped too, all but `keep`, which may move in the list. */
+static void flush_range(brr* r, uint32_t location, uint32_t offset, uint64_t size, int drop, const target* keep)
+{
+    target* hit[BRR_MAX_TARGETS];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < r->ntargets; i++)
+        if (&r->targets[i] != keep && overlaps(&r->targets[i], location, offset, size)) hit[n++] = &r->targets[i];
+    if (!n) return;
+    write_back(r, hit, n);
+    if (!drop) return;
+    for (uint32_t i = r->ntargets; i-- > 0;)
+        if (&r->targets[i] != keep && overlaps(&r->targets[i], location, offset, size)) drop_target(r, &r->targets[i]);
+}
+
 static target* find_target(brr* r, uint32_t location, uint32_t offset)
 {
     for (uint32_t i = 0; i < r->ntargets; i++)
@@ -194,29 +436,40 @@ static target* find_target(brr* r, uint32_t location, uint32_t offset)
     return NULL;
 }
 
-/* The target at (location, offset), made or grown to at least w x h. Contents survive growing. A target enters the
- * list only once its texture exists. */
-static target* get_target(brr* r, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t w, uint32_t h)
+/* The target a surface names, at least w x h, checked against guest memory. A new one is loaded from guest memory.
+ * A target of another format or pitch at the same place, and any other target over its memory, is written back and
+ * dropped first, so aliased surfaces meet in guest memory.
+ * shortcut: aliasing round-trips through guest memory; copy between the textures on the GPU if games show the cost. */
+static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t pitch, const brr_surface_format* fmt,
+                           uint32_t w, uint32_t h)
 {
-    target* t = find_target(r, location, offset);
-    if (t && t->width >= w && t->height >= h) {
-        t->pitch = pitch;
-        return t;
-    }
+    if (!w || !h) return NULL;
     if (w > BRR_MAX_TARGET_DIM || h > BRR_MAX_TARGET_DIM) {
         static int warned;
         warn_once(&warned, "a render target larger than 8192x8192 was asked for; it is not drawn");
         return NULL;
     }
+    target* t = find_target(r, location, offset);
+    if (t && (t->fmt != fmt || t->pitch != pitch)) {
+        write_back(r, &t, 1);
+        drop_target(r, t);
+        t = NULL;
+    }
+    const uint32_t nw = t ? SDL_max(w, t->width) : w, nh = t ? SDL_max(h, t->height) : h;
+    flush_range(r, location, offset, span_of(pitch, nw * fmt->bpp, nh), 1, t);
+    t = find_target(r, location, offset);
+    if (t) validate(r, t);
+    if (t && t->width >= w && t->height >= h) return t;
     if (!t && r->ntargets == BRR_MAX_TARGETS) {
         static int full;
         warn_once(&full, "more render targets than BRR_MAX_TARGETS; the extra ones are not drawn");
         return NULL;
     }
-    const uint32_t nw = t ? SDL_max(w, t->width) : w, nh = t ? SDL_max(h, t->height) : h;
-    SDL_GPUTexture* tex = new_texture(r, nw, nh);
-    if (!tex) {
-        fprintf(stderr, "[brr] render target %ux%u: %s\n", nw, nh, SDL_GetError());
+    SDL_GPUTexture* tex = new_texture(r, fmt->sdl, nw, nh);
+    uint64_t* rows = tex ? (uint64_t*)calloc(nh, sizeof *rows) : NULL;
+    if (!rows) {
+        fprintf(stderr, "[brr] render target %ux%u: %s\n", nw, nh, tex ? "out of memory" : SDL_GetError());
+        if (tex) SDL_ReleaseGPUTexture(r->dev, tex);
         return NULL;
     }
     if (!t) {
@@ -224,24 +477,139 @@ static target* get_target(brr* r, uint32_t location, uint32_t offset, uint32_t p
         SDL_zerop(t);
         t->location = location;
         t->offset = offset;
+        t->pitch = pitch;
+        t->fmt = fmt;
+        t->tex = tex;
+        t->rows = rows;
+        t->width = nw;
+        t->height = nh;
+        load_target(r, t);
+        return t;
     }
+    /* Grown: what the GPU holds stays, and the new part comes from guest memory. */
+    const uint32_t ow = t->width, oh = t->height;
     clear_texture(r, tex, argb_to_fcolor(0));
-    if (t->tex) {
-        SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd(r));
+    SDL_GPUCopyPass* cp = cmd(r) ? SDL_BeginGPUCopyPass(cmd(r)) : NULL;
+    if (cp) {
         SDL_GPUTextureLocation from, to;
         SDL_zero(from);
         SDL_zero(to);
         from.texture = t->tex;
         to.texture = tex;
-        SDL_CopyGPUTextureToTexture(cp, &from, &to, t->width, t->height, 1, false);
+        SDL_CopyGPUTextureToTexture(cp, &from, &to, ow, oh, 1, false);
         SDL_EndGPUCopyPass(cp);
-        SDL_ReleaseGPUTexture(r->dev, t->tex);
     }
+    SDL_ReleaseGPUTexture(r->dev, t->tex);
+    free(t->rows);
     t->tex = tex;
+    t->rows = rows;
     t->width = nw;
     t->height = nh;
-    t->pitch = pitch;
+    t->epoch = watch_target(r, t);
+    t->stale = 0;
+    const uint8_t* mem = target_mem(r, t, 0, nh, 1);
+    t->known = mem != NULL;
+    if (mem) {
+        if (nw > ow) upload_rect(r, t, mem + (size_t)ow * fmt->bpp, ow, 0, nw, oh);
+        if (nh > oh) upload_rect(r, t, mem + (size_t)oh * pitch, 0, oh, nw, nh);
+        remember(t, mem, 0, nh);
+    }
     return t;
+}
+
+static void mark_drawn(target* t, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    x1 = SDL_min(x1, t->width);
+    y1 = SDL_min(y1, t->height);
+    if (x1 <= x0 || y1 <= y0) return;
+    if (!t->dx1) {
+        t->dx0 = x0;
+        t->dy0 = y0;
+        t->dx1 = x1;
+        t->dy1 = y1;
+        return;
+    }
+    t->dx0 = SDL_min(t->dx0, x0);
+    t->dy0 = SDL_min(t->dy0, y0);
+    t->dx1 = SDL_max(t->dx1, x1);
+    t->dy1 = SDL_max(t->dy1, y1);
+}
+
+/* Bytes [lo, hi) of the target's memory, relative to its offset, as runs of whole pixels in rows; consecutive rows
+ * with the same run go up as one rectangle. */
+typedef struct span_rect {
+    uint32_t x0, x1, y0, y1;
+} span_rect;
+
+static void upload_written(brr* r, target* t, const span_rect* q)
+{
+    const uint8_t* mem = target_mem(r, t, q->y0, q->y1 - q->y0, 1);
+    if (!mem) return;
+    upload_rect(r, t, mem + (size_t)q->x0 * t->fmt->bpp, q->x0, q->y0, q->x1, q->y1);
+    if (t->known) remember(t, mem, q->y0, q->y1);
+}
+
+static void written_bytes(brr* r, target* t, uint64_t lo, uint64_t hi, span_rect* q)
+{
+    const uint32_t rb = row_bytes(t), bpp = t->fmt->bpp;
+    for (uint64_t a = lo; a < hi;) {
+        const uint32_t y = (uint32_t)(a / t->pitch);
+        const uint64_t start = (uint64_t)y * t->pitch, b0 = a - start, b1 = SDL_min(hi - start, (uint64_t)rb);
+        a = start + t->pitch;
+        if (b0 >= rb) continue;
+        const uint32_t x0 = (uint32_t)(b0 / bpp), x1 = (uint32_t)((b1 + bpp - 1) / bpp);
+        if (q->x1 && q->x0 == x0 && q->x1 == x1 && q->y1 == y) {
+            q->y1++;
+            continue;
+        }
+        if (q->x1) upload_written(r, t, q);
+        *q = (span_rect){x0, x1, y, y + 1};
+    }
+}
+
+/* Guest memory the walker wrote, `rows` runs of `rbytes` bytes `pitch` apart, into target `t`: exactly the pixels
+ * written, so what the GPU drew next to them stays. */
+static void wrote_into(brr* r, target* t, uint32_t offset, uint32_t pitch, uint32_t rbytes, uint32_t rows)
+{
+    if (!rbytes || !rows || t->pitch < row_bytes(t)) return;
+    const uint64_t t0 = t->offset, t1 = t0 + target_span(t);
+    span_rect q = {0, 0, 0, 0};
+    if (pitch <= rbytes) {
+        /* Runs that touch or overlap are one run. */
+        const uint64_t lo = SDL_max((uint64_t)offset, t0), hi = SDL_min(offset + span_of(pitch, rbytes, rows), t1);
+        if (lo < hi) written_bytes(r, t, lo - t0, hi - t0, &q);
+    } else {
+        /* Only the runs that reach the target. */
+        uint64_t j0 = (uint64_t)offset + rbytes > t0 ? 0 : (t0 - offset - rbytes) / pitch + 1;
+        uint64_t j1 = t1 > offset ? SDL_min((uint64_t)rows, (t1 - offset - 1) / pitch + 1) : 0;
+        if (j1 > j0 + 65536u) {
+            /* shortcut: very many short runs count as one run from the first to the last; nothing seen so far
+             * writes that shape. */
+            const uint64_t lo = SDL_max(offset + j0 * pitch, t0), hi = SDL_min(offset + (j1 - 1) * pitch + rbytes, t1);
+            if (lo < hi) written_bytes(r, t, lo - t0, hi - t0, &q);
+            j1 = j0;
+        }
+        for (uint64_t j = j0; j < j1; j++) {
+            const uint64_t a = offset + j * pitch, lo = SDL_max(a, t0), hi = SDL_min(a + rbytes, t1);
+            if (lo < hi) written_bytes(r, t, lo - t0, hi - t0, &q);
+        }
+    }
+    if (q.x1) upload_written(r, t, &q);
+}
+
+/* A 1x1 texture of the format, cleared to `c`, to blit over part of a target. */
+static SDL_GPUTexture* paint_for(brr* r, const brr_surface_format* fmt, SDL_FColor c)
+{
+    uint32_t i = 0;
+    while (i < BRR_MAX_PAINT && r->paint[i] && r->paint_fmt[i] != fmt->sdl) i++;
+    if (i == BRR_MAX_PAINT) return NULL;
+    if (!r->paint[i]) {
+        r->paint[i] = new_texture(r, fmt->sdl, 1, 1);
+        if (!r->paint[i]) return NULL;
+        r->paint_fmt[i] = fmt->sdl;
+    }
+    clear_texture(r, r->paint[i], c);
+    return r->paint[i];
 }
 
 /* ---- clears -------------------------------------------------------------------------------------------------- */
@@ -273,22 +641,32 @@ static void on_clear(void* user, const rsx_dispatch* rsx, u32 mask)
     r->last_clear = argb;
     if (x1 <= x0 || y1 <= y0) return;
 
-    const SDL_FColor c = argb_to_fcolor(argb);
-    int painted = 0;
+    const brr_surface_format* fmt = brr_color_format(s.color_format);
+    if (!fmt || !fmt->clears) {
+        static int warned;
+        warn_once(&warned, "a colour clear of G8B8 or a float surface format is not done yet; it is skipped");
+        return;
+    }
+    if (s.raster_type == 2) {
+        static int warned;
+        warn_once(&warned, "swizzled render targets are not done yet; their clears are skipped");
+        return;
+    }
+    const SDL_FColor c = brr_clear_value(fmt, argb);
+    SDL_GPUTexture* paint = NULL;
     for (u32 i = 0; i < 4; i++) {
         if (!(s.color_target & (1u << i))) continue;
-        target* t = get_target(r, s.color_location[i], s.color_offset[i], s.color_pitch[i], s.clip_x + s.clip_w,
-                               s.clip_y + s.clip_h);
+        target* t = bind_target(r, s.color_location[i], s.color_offset[i], s.color_pitch[i], fmt,
+                                s.clip_x + s.clip_w, s.clip_y + s.clip_h);
         if (!t) continue;
         if (x0 == 0 && y0 == 0 && x1 >= t->width && y1 >= t->height) {
             clear_texture(r, t->tex, c);
-            continue;
+        } else {
+            if (!paint) paint = paint_for(r, fmt, c);
+            if (!paint) continue;
+            blit(r, paint, 0, 0, 1, 1, t->tex, x0, y0, x1 - x0, y1 - y0, SDL_GPU_LOADOP_LOAD, SDL_GPU_FILTER_NEAREST);
         }
-        if (!painted) {
-            clear_texture(r, r->paint, c);
-            painted = 1;
-        }
-        blit(r, r->paint, 0, 0, 1, 1, t->tex, x0, y0, x1 - x0, y1 - y0, SDL_GPU_LOADOP_LOAD, SDL_GPU_FILTER_NEAREST);
+        mark_drawn(t, x0, y0, x1, y1);
     }
 }
 
@@ -369,7 +747,7 @@ static void take_flip(brr* r, uint32_t id)
     }
     if (!r->front || r->front_w != d.width || r->front_h != d.height) {
         if (r->front) SDL_ReleaseGPUTexture(r->dev, r->front);
-        r->front = new_texture(r, d.width, d.height);
+        r->front = new_texture(r, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, d.width, d.height);
         if (!r->front) {
             fprintf(stderr, "[brr] display frame %ux%u: %s\n", d.width, d.height, SDL_GetError());
             r->front_w = r->front_h = 0;
@@ -379,12 +757,15 @@ static void take_flip(brr* r, uint32_t id)
         r->front_w = d.width;
         r->front_h = d.height;
     }
-    const target* t = find_target(r, d.location, d.offset);
-    if (t) {
+    target* t = find_target(r, d.location, d.offset);
+    if (t && t->pitch == d.pitch && (t->fmt->rsx == 4 || t->fmt->rsx == 5 || t->fmt->rsx == 8)) {
+        validate(r, t);
         const uint32_t w = SDL_min(d.width, t->width), h = SDL_min(d.height, t->height);
         if (w < d.width || h < d.height) clear_texture(r, r->front, argb_to_fcolor(0xFF000000u));
         blit(r, t->tex, 0, 0, w, h, r->front, 0, 0, w, h, SDL_GPU_LOADOP_LOAD, SDL_GPU_FILTER_NEAREST);
     } else {
+        /* The display reads guest memory there, so what the GPU drew over it goes back first. */
+        flush_range(r, d.location, d.offset, span_of(d.pitch, d.width * 4u, d.height), 0, NULL);
         front_from_guest(r, &d);
     }
     r->has_frame = 1;
@@ -448,11 +829,21 @@ static void hook_display_buffer(void* user, uint32_t id, uint32_t location, uint
     SDL_UnlockMutex(r->lock);
 }
 
-/* Labels and reports wait for the GPU, and render targets are written back, from step 2 on. */
+/* Before a label, report or other write that the game can order against GPU output: the targets that the PPU and
+ * SPUs may read are written back, and the GPU work before the write finishes (docs/plan.md, "Correct by default"). */
 static void hook_sync(void* user, uint32_t site, uint32_t arg)
 {
     brr* r = (brr*)user;
     take_flips(r);
+    target* ts[BRR_MAX_TARGETS];
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < r->ntargets; i++) {
+        target* t = &r->targets[i];
+        if (t->dx1 && (t->location == RSX_RAW_LOCATION_MAIN || t->width * t->height <= BRR_SMALL_TARGET)) ts[n++] = t;
+    }
+    write_back(r, ts, n);
+    submit(r);
+    SDL_WaitForGPUIdle(r->dev);
     const uint32_t w[2] = {site, arg};
     record(r, BRR_REC_SYNC, w, 2, NULL, 0);
 }
@@ -465,20 +856,33 @@ static uint32_t hook_report_value(void* user, uint32_t type, uint32_t offset, ui
     return walker_value; /* occlusion counts come in step 6 */
 }
 
-static void hook_guest_read(void* user, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t row_bytes,
+/* The walker is about to read guest memory for a CPU copy: what the GPU drew there goes back first. */
+static void hook_guest_read(void* user, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t rbytes,
                             uint32_t rows)
 {
-    const uint32_t w[5] = {location, offset, pitch, row_bytes, rows};
-    record((brr*)user, BRR_REC_GUEST_READ, w, 5, NULL, 0);
+    brr* r = (brr*)user;
+    flush_range(r, location, offset, span_of(pitch, rbytes, rows), 0, NULL);
+    const uint32_t w[5] = {location, offset, pitch, rbytes, rows};
+    record(r, BRR_REC_GUEST_READ, w, 5, NULL, 0);
 }
 
-static void hook_guest_wrote(void* user, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t row_bytes,
+/* The walker wrote guest memory in a CPU copy: the targets over it take the written pixels. */
+static void hook_guest_wrote(void* user, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t rbytes,
                              uint32_t rows)
 {
-    const uint32_t w[5] = {location, offset, pitch, row_bytes, rows};
-    record((brr*)user, BRR_REC_GUEST_WROTE, w, 5, NULL, 0);
+    brr* r = (brr*)user;
+    const uint64_t size = span_of(pitch, rbytes, rows);
+    for (uint32_t i = 0; i < r->ntargets; i++)
+        if (overlaps(&r->targets[i], location, offset, size))
+            wrote_into(r, &r->targets[i], offset, pitch, rbytes, rows);
+    const uint32_t w[5] = {location, offset, pitch, rbytes, rows};
+    record(r, BRR_REC_GUEST_WROTE, w, 5, NULL, 0);
 }
 
+/* An SPU wrote guest memory. It comes from an SPU thread, where no GPU work can be done, and names a guest address
+ * rather than an RSX offset; the next check of a target over it finds the write instead (validate).
+ * shortcut: SPU writes into render targets land a row at a time at the next check; queue them for the render thread
+ * if a game's SPUs write into targets the GPU draws next to. */
 static void hook_guest_wrote_ea(void* user, uint32_t ea, uint32_t size)
 {
     const uint32_t w[2] = {ea, size};
@@ -513,6 +917,8 @@ brr* brr_create(const brr_desc* desc)
     if (!r) return NULL;
     r->guest = desc->guest;
     r->guest_user = desc->guest_user;
+    r->watch = desc->watch;
+    r->clean_since = desc->clean_since;
     r->lock = SDL_CreateMutex();
     r->rsx = (rsx_dispatch*)malloc(sizeof *r->rsx);
     if (!r->lock || !r->rsx) goto fail;
@@ -546,11 +952,6 @@ brr* brr_create(const brr_desc* desc)
             goto fail;
         }
     }
-    r->paint = new_texture(r, 1, 1);
-    if (!r->paint) {
-        fprintf(stderr, "[brr] GPU texture: %s\n", SDL_GetError());
-        goto fail;
-    }
 
     const char* cap = desc->capture_path ? desc->capture_path : SDL_getenv("BRR_CAPTURE");
     if (cap && *cap) {
@@ -582,9 +983,13 @@ void brr_destroy(brr* r)
     if (!r) return;
     if (r->dev) {
         submit_and_wait(r);
-        for (uint32_t i = 0; i < r->ntargets; i++) SDL_ReleaseGPUTexture(r->dev, r->targets[i].tex);
+        for (uint32_t i = 0; i < r->ntargets; i++) {
+            SDL_ReleaseGPUTexture(r->dev, r->targets[i].tex);
+            free(r->targets[i].rows);
+        }
         if (r->front) SDL_ReleaseGPUTexture(r->dev, r->front);
-        if (r->paint) SDL_ReleaseGPUTexture(r->dev, r->paint);
+        for (uint32_t i = 0; i < BRR_MAX_PAINT; i++)
+            if (r->paint[i]) SDL_ReleaseGPUTexture(r->dev, r->paint[i]);
         if (r->win_claimed) SDL_ReleaseWindowFromGPUDevice(r->dev, r->win);
         SDL_DestroyGPUDevice(r->dev);
     }
