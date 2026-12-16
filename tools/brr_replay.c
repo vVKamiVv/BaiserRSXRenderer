@@ -134,7 +134,12 @@ static int replay(const char* path, int window, frame* out)
         }
         switch (rec.type) {
         case BRR_REC_METHOD: h->method(h->user, w[0], w[1]); break;
-        case BRR_REC_FLIP: h->flip(h->user, w[0]); break;
+        case BRR_REC_FLIP:
+            /* The record marks where the flip was taken, so it is taken here and not at whatever hook comes next:
+             * `idle` takes queued flips (and submits, which changes nothing a frame shows). */
+            h->flip(h->user, w[0]);
+            h->idle(h->user, 0);
+            break;
         case BRR_REC_DISPLAY_BUFFER: h->display_buffer(h->user, w[0], w[1], w[2], w[3], w[4], w[5]); break;
         case BRR_REC_MEMORY:
             if (mem_put(&mem, w[0], w[1], rec.bytes, rec.nbytes) != 0) rc = 2;

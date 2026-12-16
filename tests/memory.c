@@ -462,7 +462,7 @@ static void test_flip_during_write(void)
 }
 
 /* A walker write over a drawn row and undrawn rows: the undrawn ones come from memory whole, so a game pixel
- * elsewhere in them comes too. */
+ * elsewhere in them comes too, and the drawn row keeps its drawn pixels next to the written ones. */
 static void test_write_mixed_rows(void)
 {
     const uint32_t off = 0x10000, w = 64, h = 64, pitch = 256;
@@ -470,13 +470,15 @@ static void test_write_mixed_rows(void)
     fill(m, pitch * h);
     brr* r = make(0);
     surface(r, 8, LOCAL, off, pitch, w, h);
-    scissor(r, 0, 0, 16, 1);
+    scissor(r, 32, 0, 16, 1);
     clear(r, 0xFF123456u);
     put_be(m + 30 * pitch + 40 * 4, 0xFFABCDEFu, 4);
     for (uint32_t y = 0; y < h; y++) fill(m + y * pitch, 64);
     cpu_wrote(r, LOCAL, off, pitch, 64, h);
     const uint32_t shown = frame_pixel(r, off, pitch, w, h, 40, 30);
     CHECK(shown == 0xABCDEF, "mixed rows: (40, 30) shows %06X, expected the game's ABCDEF", shown);
+    const uint32_t drawn = frame_pixel(r, off, pitch, w, h, 40, 0);
+    CHECK(drawn == 0x123456, "mixed rows: drawn (40, 0) shows %06X, expected 123456", drawn);
     brr_destroy(r);
 }
 
