@@ -215,6 +215,31 @@ static void scene_bad_pitch(scene* s)
     flip(s, 0);
 }
 
+/* A flip taken, then a walker CPU copy into the flipped target before any other hook: the frame is the target as it
+ * was at the flip. Replay takes the flip where it was recorded, not at the copy. */
+static void scene_flip_then_write(scene* s)
+{
+    const uint32_t w = 64, h = 32, pitch = w * 4, blue = 0xFF0000FFu;
+    display(s, 0, 0, pitch, w, h);
+    surface(s, FMT_A8R8G8B8, 0, 0, 0, w, h);
+    method(s, COLOR0_PITCH, pitch);
+    clear(s, blue);
+    const uint32_t id = 0;
+    brr_capture_write(s->c, BRR_REC_FLIP, &id, 1, NULL, 0);
+    uint8_t green[64 * 4];
+    for (uint32_t i = 0; i < w; i++) {
+        green[i * 4] = 0xFF;
+        green[i * 4 + 1] = 0x00;
+        green[i * 4 + 2] = 0xFF;
+        green[i * 4 + 3] = 0x00;
+    }
+    const uint32_t where[2] = {0, 16 * pitch};
+    brr_capture_write(s->c, BRR_REC_MEMORY, where, 2, green, sizeof green);
+    const uint32_t wrote[5] = {0, 16 * pitch, pitch, pitch, 1};
+    brr_capture_write(s->c, BRR_REC_GUEST_WROTE, wrote, 5, NULL, 0);
+    expect_rect(s, 0, 0, w, h, blue);
+}
+
 /* A MEMORY record claiming 0xFFFFFFFD bytes, whose padded size wraps to 0 in 32 bits, and then the file ends: the
  * reader must call the file cut short. Written by hand, since the writer would write the bytes. */
 static int write_bad_record(const char* path)
@@ -241,6 +266,7 @@ static const scene_def k_scenes[] = {
     {"aa_scissor", scene_aa_scissor, W, H},
     {"cpu_display", scene_cpu_display, 64, 32},
     {"bad_pitch", scene_bad_pitch, 1, 3},
+    {"flip_then_write", scene_flip_then_write, 64, 32},
 };
 
 int main(int argc, char** argv)
