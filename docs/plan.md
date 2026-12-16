@@ -129,6 +129,12 @@ devices, and the occlusion count was exact on both:
     address, so it is unknown whether that target is in local memory. The small-target rule covers it either way.
     Homebrew does read local targets from the PPU, and a real PS3 returns the right data (RPCS3 issue #20212). The
     hardware allows such reads; the games checked so far don't make them.
+
+    The hardware explains why. The PS3 Developer wiki's RSX page gives measured bandwidth for Cell reads of RSX local
+    memory as 16 MB/s, against 16.8 GB/s for reads of main memory; the RSX itself reads local memory at 22.4 GB/s. At
+    16 MB/s, a CPU read of one 1280x720 colour target takes about 230 ms, so a game that needs a target on the CPU
+    has the RSX copy it into main memory first. Small reads, like inFAMOUS 2's 20x11 target (under 1 KB), stay cheap
+    enough for a game to make; the small-target rule covers those.
   - An opt-in check mode finds reads that the rule misses. At each label or report write, it removes all access to
     the memory pages of local targets. A PPU or SPU read of those pages then faults. The renderer writes the target
     back, restores access to its pages and logs the read. The mode costs nothing when off. It needs a second,
