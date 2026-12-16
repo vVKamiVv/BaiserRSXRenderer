@@ -776,10 +776,17 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
         pending++;
     }
     if (cp) SDL_EndGPUCopyPass(cp);
+    uint64_t freed = 0;
     for (uint32_t i = 0; i < n; i++)
         for (int k = 0; k < 2; k++)
-            if (packs[i][k]) SDL_ReleaseGPUTexture(r->dev, packs[i][k]);
-    if (!pending) return;
+            if (packs[i][k]) {
+                SDL_ReleaseGPUTexture(r->dev, packs[i][k]);
+                freed += (uint64_t)ts[i]->width * ts[i]->height * (k ? 1u : 4u);
+            }
+    if (!pending) {
+        spent(r, freed);
+        return;
+    }
     submit(r);
     SDL_WaitForGPUIdle(r->dev);
     /* The watch sees the renderer's own writes too, and targets can share pages: ask it about every target first,
@@ -830,9 +837,16 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
     }
 }
 
+/* What a target's texture takes at most, for the command buffer's budget: depth formats hold up to 8 bytes a pixel. */
+static uint64_t target_bytes(const target* t)
+{
+    return (uint64_t)t->width * t->height * (t->fmt->zeta ? 8u : t->fmt->bpp);
+}
+
 static void drop_target(brr* r, target* t)
 {
     SDL_ReleaseGPUTexture(r->dev, t->tex);
+    spent(r, target_bytes(t));
     free(t->rows);
     *t = r->targets[--r->ntargets];
 }
@@ -935,6 +949,7 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
         SDL_EndGPUCopyPass(cp);
     }
     SDL_ReleaseGPUTexture(r->dev, t->tex);
+    spent(r, target_bytes(t));
     memcpy(rows, t->rows, oh * sizeof *rows); /* the drawn pixels stay drawn */
     free(t->rows);
     t->tex = tex;
