@@ -301,11 +301,24 @@ static void swz_row(const target* t, uint8_t* g, uint32_t y, uint32_t x0, uint32
     }
 }
 
+/* Whether the target's rows fit in guest memory's 4 GB without overlapping. */
+static int target_fits(const target* t)
+{
+    const uint64_t span = target_span(t);
+    return t->pitch >= row_bytes(t) && span <= 0xFFFFFFFFu && (uint64_t)t->offset + span <= 0x100000000ull;
+}
+
+/* Whether all of the target's guest memory is mapped, without reading it. */
+static int target_mapped(brr* r, const target* t)
+{
+    return target_fits(t) && guest_at(r, t->location, t->offset, (uint32_t)target_span(t), 0) != NULL;
+}
+
 static uint8_t* target_mem(brr* r, const target* t, uint32_t y0, uint32_t rows, int look)
 {
     const uint32_t rb = row_bytes(t);
     const uint64_t span = target_span(t);
-    if (!rows || t->pitch < rb || span > 0xFFFFFFFFu || (uint64_t)t->offset + span > 0x100000000ull) return NULL;
+    if (!rows || (uint64_t)y0 + rows > t->height || !target_fits(t)) return NULL;
     if (t->lin) {
         /* The rows of a swizzled target are spread over all of its memory: they come out of it into `lin`. */
         uint8_t* g = guest_at(r, t->location, t->offset, (uint32_t)span, look);
@@ -763,13 +776,13 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
     SDL_GPUTexture* packs[BRR_MAX_TARGETS][2] = {{NULL}};
     int packed[BRR_MAX_TARGETS] = {0};
     for (uint32_t i = 0; i < n; i++)
-        if (ts[i]->fmt->zeta && ts[i]->dx1 && target_mem(r, ts[i], 0, ts[i]->height, 0))
+        if (ts[i]->fmt->zeta && ts[i]->dx1 && target_mapped(r, ts[i]))
             packed[i] = zs_pack(r, ts[i], packs[i]);
     SDL_GPUCopyPass* cp = NULL;
     uint32_t pending = 0;
     for (uint32_t i = 0; i < n; i++) {
         const target* t = ts[i];
-        if (!t->dx1 || !target_mem(r, t, 0, t->height, 0) || (t->fmt->zeta && !packed[i])) continue;
+        if (!t->dx1 || !target_mapped(r, t) || (t->fmt->zeta && !packed[i])) continue;
         if (!cp) cp = cmd(r) ? SDL_BeginGPUCopyPass(cmd(r)) : NULL;
         if (!cp) break;
         const uint32_t w = t->dx1 - t->dx0, h = t->dy1 - t->dy0;
@@ -824,9 +837,10 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
         if (!tbs[i]) continue;
         target* t = ts[i];
         const uint32_t w = t->dx1 - t->dx0, h = t->dy1 - t->dy0, bpp = t->fmt->bpp, rb = row_bytes(t);
-        uint8_t* mem = target_mem(r, t, 0, t->height, 0);
-        /* A swizzled target's rows go into `lin`, then each drawn pixel to its place in guest memory. */
-        uint8_t* g = t->lin ? guest_at(r, t->location, t->offset, (uint32_t)target_span(t), 0) : NULL;
+        /* The drawn rows, from row dy0; a swizzled target's go into `lin`, then each drawn pixel to its place in
+         * guest memory. */
+        uint8_t* mem = target_mem(r, t, t->dy0, t->dy1 - t->dy0, 0);
+        uint8_t* g = mem && t->lin ? guest_at(r, t->location, t->offset, (uint32_t)target_span(t), 0) : NULL;
         const uint8_t* src = (const uint8_t*)SDL_MapGPUTransferBuffer(r->dev, tbs[i], false);
         if (mem && src && (!t->lin || g)) {
             /* Only the pixels drawn in each row go back. A row that something else also wrote since the last look
@@ -834,7 +848,7 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
             for (uint32_t y = t->dy0; y < t->dy1; y++) {
                 row_state* rs = &t->rows[y];
                 if (!rs->x1) continue;
-                uint8_t* m = mem + (size_t)y * t->pitch;
+                uint8_t* m = mem + (size_t)(y - t->dy0) * t->pitch;
                 const int other_wrote = t->known && brr_hash(m, rb) != rs->hash;
                 const size_t first = (size_t)(y - t->dy0) * w + (rs->x0 - t->dx0);
                 if (t->fmt->zeta)
@@ -1047,7 +1061,8 @@ typedef struct span_rect {
  * cap, earlier writes by something else elsewhere in the row are taken as seen. */
 static void upload_written(brr* r, target* t, span_rect* q)
 {
-    const uint8_t* mem = target_mem(r, t, q->y0, q->y1 - q->y0, 1);
+    /* wrote_into has a swizzled target's rows in `lin` already */
+    const uint8_t* mem = t->lin ? t->lin + (size_t)q->y0 * row_bytes(t) : target_mem(r, t, q->y0, q->y1 - q->y0, 1);
     if (!mem) return;
     for (uint32_t y = q->y0; y < q->y1;) {
         q->uploads++;
@@ -1118,6 +1133,9 @@ static void written_bytes(brr* r, target* t, uint64_t lo, uint64_t hi, span_rect
 static void wrote_into(brr* r, target* t, uint32_t offset, uint32_t pitch, uint32_t rbytes, uint32_t rows)
 {
     if (!rbytes || !rows || t->pitch < row_bytes(t)) return;
+    /* A swizzled target's written pixels lie anywhere in its rows: all of them come out of memory once, in one
+     * recorded read. */
+    if (t->lin && !target_mem(r, t, 0, t->height, 1)) return;
     const uint64_t t0 = t->offset, t1 = t0 + target_span(t);
     span_rect q = {0, 0, 0, 0, 0};
     if (pitch <= rbytes) {
@@ -1165,6 +1183,13 @@ static SDL_GPUTexture* paint_for(brr* r, const brr_surface_format* fmt, SDL_FCol
 static target* surface_target(brr* r, const rsx_dsp_surface* s, uint32_t location, uint32_t offset, uint32_t pitch,
                               const brr_surface_format* fmt, uint32_t sw, uint32_t sh)
 {
+    if (sw && fmt->bpp > 4) {
+        /* shortcut: texels wider than 4 bytes swizzle in 4-byte units (docs/plan.md, "Hardware facts"), which is not
+         * coded; nothing reaches it until the float formats have clears or draws. */
+        static int warned;
+        warn_once(&warned, "a swizzled surface of a float format is not done; it is not drawn");
+        return NULL;
+    }
     if (sw) return bind_target(r, location, offset, sw * fmt->bpp, fmt, sw, sh, 1);
     return bind_target(r, location, offset, pitch, fmt, s->clip_x + s->clip_w, s->clip_y + s->clip_h, 0);
 }
