@@ -71,6 +71,10 @@ typedef struct target {
     int known;
     uint64_t epoch; /* the page-write watch's epoch for that look, or 0 */
     int stale;      /* something may have written the memory since the look, whatever the epoch says */
+    /* A swizzled target (SURFACE_FORMAT type 2) has `lin`, its guest memory with the rows in order, which target_mem
+     * fills, and the index bits that hold x and y (brr_swizzle_masks). Its pitch is its row size: rows are packed. */
+    uint8_t* lin;
+    uint32_t swz_x, swz_y;
 } target;
 
 typedef struct display_buffer {
@@ -279,14 +283,37 @@ static uint64_t target_span(const target* t) { return span_of(t->pitch, row_byte
 /* Rows [y0, y0 + rows) of the target's guest memory, from pixel 0 of row y0, or NULL where that memory is not mapped
  * or the target's rows would overlap. `look` records the read in a capture: every read whose bytes the renderer uses
  * is one, so replay finds the same bytes; a pointer that is only written through is not. */
+static uint8_t* guest_at(brr* r, uint32_t location, uint32_t offset, uint32_t size, int look)
+{
+    if (look) return guest_bytes(r, location, offset, size);
+    return r->guest ? r->guest(r->guest_user, location, offset, size) : NULL;
+}
+
+/* Pixels [x0, x1) of row y between a swizzled target's guest memory `g` and its rows in `lin`: into `lin` when `in`. */
+static void swz_row(const target* t, uint8_t* g, uint32_t y, uint32_t x0, uint32_t x1, int in)
+{
+    const uint32_t bpp = t->fmt->bpp, mx = t->swz_x, sy = brr_deposit(y, t->swz_y);
+    uint8_t* row = t->lin + (size_t)y * row_bytes(t);
+    for (uint32_t x = x0, sx = brr_deposit(x0, mx); x < x1; x++, sx = ((sx | ~mx) + 1u) & mx) {
+        uint8_t* p = g + (size_t)(sx | sy) * bpp;
+        if (in) memcpy(row + (size_t)x * bpp, p, bpp);
+        else memcpy(p, row + (size_t)x * bpp, bpp);
+    }
+}
+
 static uint8_t* target_mem(brr* r, const target* t, uint32_t y0, uint32_t rows, int look)
 {
     const uint32_t rb = row_bytes(t);
     const uint64_t span = target_span(t);
     if (!rows || t->pitch < rb || span > 0xFFFFFFFFu || (uint64_t)t->offset + span > 0x100000000ull) return NULL;
-    const uint32_t off = t->offset + y0 * t->pitch, size = (uint32_t)span_of(t->pitch, rb, rows);
-    if (look) return guest_bytes(r, t->location, off, size);
-    return r->guest ? r->guest(r->guest_user, t->location, off, size) : NULL;
+    if (t->lin) {
+        /* The rows of a swizzled target are spread over all of its memory: they come out of it into `lin`. */
+        uint8_t* g = guest_at(r, t->location, t->offset, (uint32_t)span, look);
+        if (!g) return NULL;
+        for (uint32_t y = y0; y < y0 + rows; y++) swz_row(t, g, y, 0, t->width, 1);
+        return t->lin + (size_t)y0 * rb;
+    }
+    return guest_at(r, t->location, t->offset + y0 * t->pitch, (uint32_t)span_of(t->pitch, rb, rows), look);
 }
 
 static uint64_t watch_target(brr* r, const target* t)
@@ -798,8 +825,10 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
         target* t = ts[i];
         const uint32_t w = t->dx1 - t->dx0, h = t->dy1 - t->dy0, bpp = t->fmt->bpp, rb = row_bytes(t);
         uint8_t* mem = target_mem(r, t, 0, t->height, 0);
+        /* A swizzled target's rows go into `lin`, then each drawn pixel to its place in guest memory. */
+        uint8_t* g = t->lin ? guest_at(r, t->location, t->offset, (uint32_t)target_span(t), 0) : NULL;
         const uint8_t* src = (const uint8_t*)SDL_MapGPUTransferBuffer(r->dev, tbs[i], false);
-        if (mem && src) {
+        if (mem && src && (!t->lin || g)) {
             /* Only the pixels drawn in each row go back. A row that something else also wrote since the last look
              * keeps its old hash, so the next validate loads the merged row. */
             for (uint32_t y = t->dy0; y < t->dy1; y++) {
@@ -812,6 +841,7 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
                     zs_to_mem(t->fmt, src, w, h, first, m + (size_t)rs->x0 * bpp, rs->x1 - rs->x0);
                 else
                     brr_host_to_mem(t->fmt, src + first * bpp, m + (size_t)rs->x0 * bpp, rs->x1 - rs->x0);
+                if (g) swz_row(t, g, y, rs->x0, rs->x1, 0);
                 if (other_wrote) t->stale = 1;
                 else if (t->known) rs->hash = brr_hash(m, rb);
                 rs->x0 = rs->x1 = 0;
@@ -824,7 +854,7 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
             t->dx0 = t->dy0 = t->dx1 = t->dy1 = 0;
         }
         if (src) SDL_UnmapGPUTransferBuffer(r->dev, tbs[i]);
-        if (!mem || !src) {
+        if (!mem || !src || (t->lin && !g)) {
             SDL_ReleaseGPUTransferBuffer(r->dev, tbs[i]);
             tbs[i] = NULL; /* nothing written: the watch stays as it was */
         }
@@ -848,6 +878,7 @@ static void drop_target(brr* r, target* t)
     SDL_ReleaseGPUTexture(r->dev, t->tex);
     spent(r, target_bytes(t));
     free(t->rows);
+    free(t->lin);
     *t = r->targets[--r->ntargets];
 }
 
@@ -880,11 +911,12 @@ static target* find_target(brr* r, uint32_t location, uint32_t offset)
 }
 
 /* The target a surface names, at least w x h, checked against guest memory. A new one is loaded from guest memory.
- * A target of another format or pitch at the same place, and any other target over its memory, is written back and
- * dropped first, so aliased surfaces meet in guest memory.
+ * A target of another format, pitch or layout at the same place, and any other target over its memory, is written
+ * back and dropped first, so aliased surfaces meet in guest memory. A swizzled target (`swz`) is exactly w x h, both
+ * powers of two, with packed rows: its layout depends on its size, so one of another size is dropped too.
  * shortcut: aliasing round-trips through guest memory; copy between the textures on the GPU if games show the cost. */
 static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t pitch, const brr_surface_format* fmt,
-                           uint32_t w, uint32_t h)
+                           uint32_t w, uint32_t h, int swz)
 {
     if (!w || !h) return NULL;
     if (w > BRR_MAX_TARGET_DIM || h > BRR_MAX_TARGET_DIM) {
@@ -894,8 +926,9 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
     }
     target* t = find_target(r, location, offset);
     /* A depth target that grows goes the same way: SDL3 can't copy part of one depth texture into another. */
-    if (t && (t->fmt != fmt || t->pitch != pitch || (fmt->zeta && (w > t->width || h > t->height)))) {
-        if (t->fmt == fmt && t->pitch == pitch) {
+    if (t && (t->fmt != fmt || t->pitch != pitch || !t->lin != !swz ||
+              (swz && (w != t->width || h != t->height)) || (fmt->zeta && (w > t->width || h > t->height)))) {
+        if (t->fmt == fmt && t->pitch == pitch && !swz && !t->lin) {
             /* It covers both sizes from now on, so sizes that take turns don't reload it at every clear. */
             w = SDL_max(w, t->width);
             h = SDL_max(h, t->height);
@@ -916,9 +949,11 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
     }
     SDL_GPUTexture* tex = new_texture(r, fmt->sdl, nw, nh);
     row_state* rows = tex ? (row_state*)calloc(nh, sizeof *rows) : NULL;
-    if (!rows) {
+    uint8_t* lin = rows && swz ? (uint8_t*)malloc((size_t)nw * nh * fmt->bpp) : NULL;
+    if (!rows || (swz && !lin)) {
         fprintf(stderr, "[brr] render target %ux%u: %s\n", nw, nh, tex ? "out of memory" : SDL_GetError());
         if (tex) SDL_ReleaseGPUTexture(r->dev, tex);
+        free(rows);
         return NULL;
     }
     if (!t) {
@@ -932,6 +967,10 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
         t->rows = rows;
         t->width = nw;
         t->height = nh;
+        t->lin = lin;
+        if (swz)
+            brr_swizzle_masks((uint32_t)SDL_MostSignificantBitIndex32(nw), (uint32_t)SDL_MostSignificantBitIndex32(nh),
+                              &t->swz_x, &t->swz_y);
         load_target(r, t);
         return t;
     }
@@ -1027,31 +1066,50 @@ static void upload_written(brr* r, target* t, span_rect* q)
     if (t->known) remember(t, mem, q->y0, q->y1);
 }
 
+/* One written rectangle: it joins `q` when it continues `q` down, or once `q` is past BRR_MAX_WRITE_RECTS; otherwise
+ * `q` goes up and the rectangle takes its place. */
+static void written_rect(brr* r, target* t, span_rect* q, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1)
+{
+    if (q->x1 && q->x0 == x0 && q->x1 == x1 && q->y1 == y0) {
+        q->y1 = y1;
+        return;
+    }
+    if (q->x1 && q->uploads >= BRR_MAX_WRITE_RECTS) {
+        q->x0 = SDL_min(q->x0, x0);
+        q->x1 = SDL_max(q->x1, x1);
+        q->y0 = SDL_min(q->y0, y0);
+        q->y1 = SDL_max(q->y1, y1);
+        return;
+    }
+    if (q->x1) upload_written(r, t, q);
+    q->x0 = x0;
+    q->x1 = x1;
+    q->y0 = y0;
+    q->y1 = y1;
+}
+
 static void written_bytes(brr* r, target* t, uint64_t lo, uint64_t hi, span_rect* q)
 {
     const uint32_t rb = row_bytes(t), bpp = t->fmt->bpp;
+    if (t->lin) {
+        /* The pixels of a swizzled target that one write reaches: an aligned run of 2^k of them is a rectangle on the
+         * surface, so the write splits into at most two such runs per size. */
+        for (uint64_t p = lo / bpp, p1 = (hi + bpp - 1) / bpp; p < p1;) {
+            uint32_t k = 0;
+            while (!(p & ((2ull << k) - 1)) && p + (2ull << k) <= p1) k++;
+            const uint32_t i = (uint32_t)p, last = (1u << k) - 1u;
+            const uint32_t x0 = brr_extract(i, t->swz_x), y0 = brr_extract(i, t->swz_y);
+            written_rect(r, t, q, x0, x0 + brr_extract(last, t->swz_x) + 1u, y0, y0 + brr_extract(last, t->swz_y) + 1u);
+            p += 1ull << k;
+        }
+        return;
+    }
     for (uint64_t a = lo; a < hi;) {
         const uint32_t y = (uint32_t)(a / t->pitch);
         const uint64_t start = (uint64_t)y * t->pitch, b0 = a - start, b1 = SDL_min(hi - start, (uint64_t)rb);
         a = start + t->pitch;
         if (b0 >= rb) continue;
-        const uint32_t x0 = (uint32_t)(b0 / bpp), x1 = (uint32_t)((b1 + bpp - 1) / bpp);
-        if (q->x1 && q->x0 == x0 && q->x1 == x1 && q->y1 == y) {
-            q->y1++;
-            continue;
-        }
-        if (q->x1 && q->uploads >= BRR_MAX_WRITE_RECTS) {
-            q->x0 = SDL_min(q->x0, x0);
-            q->x1 = SDL_max(q->x1, x1);
-            q->y0 = SDL_min(q->y0, y);
-            q->y1 = SDL_max(q->y1, y + 1);
-            continue;
-        }
-        if (q->x1) upload_written(r, t, q);
-        q->x0 = x0;
-        q->x1 = x1;
-        q->y0 = y;
-        q->y1 = y + 1;
+        written_rect(r, t, q, (uint32_t)(b0 / bpp), (uint32_t)((b1 + bpp - 1) / bpp), y, y + 1);
     }
 }
 
@@ -1102,16 +1160,24 @@ static SDL_GPUTexture* paint_for(brr* r, const brr_surface_format* fmt, SDL_FCol
 
 /* ---- clears -------------------------------------------------------------------------------------------------- */
 
+/* A surface's target: its pitch and the clip's far corner, or for a swizzled surface (`sw` x `sh`, 0 when linear)
+ * its size and packed rows. */
+static target* surface_target(brr* r, const rsx_dsp_surface* s, uint32_t location, uint32_t offset, uint32_t pitch,
+                              const brr_surface_format* fmt, uint32_t sw, uint32_t sh)
+{
+    if (sw) return bind_target(r, location, offset, sw * fmt->bpp, fmt, sw, sh, 1);
+    return bind_target(r, location, offset, pitch, fmt, s->clip_x + s->clip_w, s->clip_y + s->clip_h, 0);
+}
+
 /* The depth and stencil part of CLEAR_SURFACE, into the zeta surface (SURFACE_ZETA_OFFSET, SURFACE_PITCH_Z). */
 static void clear_zeta(brr* r, const rsx_dispatch* rsx, const rsx_dsp_surface* s, u32 mask, u32 x0, u32 y0, u32 x1,
-                       u32 y1)
+                       u32 y1, u32 sw, u32 sh)
 {
     if (!zs_init(r)) return;
     const brr_surface_format* fmt =
         brr_zeta_format(s->depth_format, (rsx_dsp_reg(rsx, REG_CONTROL0) >> 12) & 1u, r->no_d24s8);
     if (!fmt) return; /* no depth surface */
-    target* t = bind_target(r, s->zeta_location, s->zeta_offset, s->zeta_pitch, fmt, s->clip_x + s->clip_w,
-                            s->clip_y + s->clip_h);
+    target* t = surface_target(r, s, s->zeta_location, s->zeta_offset, s->zeta_pitch, fmt, sw, sh);
     if (t && zs_clear(r, t, (mask & RSX_CLEAR_DEPTH) != 0, (mask & RSX_CLEAR_STENCIL) != 0,
                       rsx_dsp_clear_zstencil(rsx), x0, y0, x1, y1))
         mark_drawn(t, x0, y0, x1, y1);
@@ -1135,17 +1201,29 @@ static void on_clear(void* user, const rsx_dispatch* rsx, u32 mask)
     /* The scissor is in pixels; the clip is already at sample resolution for an antialiased surface. */
     const u32 x0 = SDL_max(s.clip_x, (sh & 0xFFFFu) * s.aa_sx);
     const u32 y0 = SDL_max(s.clip_y, (sv & 0xFFFFu) * s.aa_sy);
-    const u32 x1 = SDL_min(s.clip_x + s.clip_w, ((sh & 0xFFFFu) + (sh >> 16)) * s.aa_sx);
-    const u32 y1 = SDL_min(s.clip_y + s.clip_h, ((sv & 0xFFFFu) + (sv >> 16)) * s.aa_sy);
+    u32 x1 = SDL_min(s.clip_x + s.clip_w, ((sh & 0xFFFFu) + (sh >> 16)) * s.aa_sx);
+    u32 y1 = SDL_min(s.clip_y + s.clip_h, ((sv & 0xFFFFu) + (sv >> 16)) * s.aa_sy);
     const u32 argb = rsx_dsp_clear_color(rsx);
     if (colour) r->last_clear = argb;
-    if (x1 <= x0 || y1 <= y0) return;
+    /* A swizzled surface is 2^lw x 2^lh, from SURFACE_FORMAT bits 16-23 and 24-31, and so is its depth surface: the
+     * type field is one for both (Mesa's nv30 driver, nv30_state_validate.c), which never swizzles an antialiased
+     * surface (nv30_miptree.c). */
+    u32 sw = 0, swh = 0;
     if (s.raster_type == 2) {
-        static int warned;
-        warn_once(&warned, "swizzled render targets are not done yet; their clears are skipped");
-        return;
+        const u32 f = rsx_dsp_reg(rsx, REG_SURFACE_FORMAT), lw = (f >> 16) & 0xFFu, lh = f >> 24;
+        if (s.aa_sx * s.aa_sy != 1 || lw > 13 || lh > 13) {
+            static int warned;
+            warn_once(&warned, "an antialiased swizzled surface, or one over 8192x8192, is not done; its clears are "
+                               "skipped");
+            return;
+        }
+        sw = 1u << lw;
+        swh = 1u << lh;
+        x1 = SDL_min(x1, sw);
+        y1 = SDL_min(y1, swh);
     }
-    if (zs) clear_zeta(r, rsx, &s, mask, x0, y0, x1, y1);
+    if (x1 <= x0 || y1 <= y0) return;
+    if (zs) clear_zeta(r, rsx, &s, mask, x0, y0, x1, y1, sw, swh);
     if (!colour) return;
 
     const brr_surface_format* fmt = brr_color_format(s.color_format);
@@ -1158,8 +1236,7 @@ static void on_clear(void* user, const rsx_dispatch* rsx, u32 mask)
     SDL_GPUTexture* paint = NULL;
     for (u32 i = 0; i < 4; i++) {
         if (!(s.color_target & (1u << i))) continue;
-        target* t = bind_target(r, s.color_location[i], s.color_offset[i], s.color_pitch[i], fmt,
-                                s.clip_x + s.clip_w, s.clip_y + s.clip_h);
+        target* t = surface_target(r, &s, s.color_location[i], s.color_offset[i], s.color_pitch[i], fmt, sw, swh);
         if (!t) continue;
         if (x0 == 0 && y0 == 0 && x1 >= t->width && y1 >= t->height) {
             clear_texture(r, t->tex, c);
@@ -1260,7 +1337,7 @@ static void take_flip(brr* r, uint32_t id)
         r->front_h = d.height;
     }
     target* t = find_target(r, d.location, d.offset);
-    if (t && t->pitch == d.pitch && t->width >= d.width && t->height >= d.height &&
+    if (t && !t->lin && t->pitch == d.pitch && t->width >= d.width && t->height >= d.height &&
         (t->fmt->rsx == 4 || t->fmt->rsx == 5 || t->fmt->rsx == 8)) {
         validate(r, t);
         blit(r, t->tex, 0, 0, d.width, d.height, r->front, 0, 0, d.width, d.height, SDL_GPU_LOADOP_LOAD,
@@ -1491,6 +1568,7 @@ void brr_destroy(brr* r)
         for (uint32_t i = 0; i < r->ntargets; i++) {
             SDL_ReleaseGPUTexture(r->dev, r->targets[i].tex);
             free(r->targets[i].rows);
+            free(r->targets[i].lin);
         }
         if (r->front) SDL_ReleaseGPUTexture(r->dev, r->front);
         for (uint32_t i = 0; i < BRR_MAX_PAINT; i++)

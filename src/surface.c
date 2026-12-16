@@ -142,6 +142,33 @@ SDL_FColor brr_clear_value(const brr_surface_format* f, uint32_t raw)
     return c;
 }
 
+void brr_swizzle_masks(uint32_t lw, uint32_t lh, uint32_t* mx, uint32_t* my)
+{
+    uint32_t x = 0, y = 0, bit = 0;
+    for (uint32_t b = 0; b < 13; b++) {
+        if (b < lw) x |= 1u << bit++;
+        if (b < lh) y |= 1u << bit++;
+    }
+    *mx = x;
+    *my = y;
+}
+
+uint32_t brr_deposit(uint32_t v, uint32_t mask)
+{
+    uint32_t out = 0;
+    for (uint32_t b = 1; mask; b <<= 1, mask &= mask - 1)
+        if (v & b) out |= mask & (0u - mask);
+    return out;
+}
+
+uint32_t brr_extract(uint32_t i, uint32_t mask)
+{
+    uint32_t out = 0;
+    for (uint32_t b = 1; mask; b <<= 1, mask &= mask - 1)
+        if (i & mask & (0u - mask)) out |= b;
+    return out;
+}
+
 uint64_t brr_hash(const uint8_t* p, size_t n)
 {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;

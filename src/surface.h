@@ -57,6 +57,17 @@ void brr_host_to_mem(const brr_surface_format* f, const uint8_t* host, uint8_t* 
  * own format (src/gallium/drivers/nouveau/nv30/nv30_clear.c, pack_rgba). Only for formats with `clears` set. */
 SDL_FColor brr_clear_value(const brr_surface_format* f, uint32_t raw);
 
+/* A swizzled 2^lw x 2^lh surface (SURFACE_FORMAT type 2) holds its pixels in one run, pixel (x, y) at an index that
+ * takes one bit of x, then one of y, while each has bits left, so the larger dimension's last bits follow in order:
+ * the Morton order of Mesa's nv30 driver (src/gallium/drivers/nouveau/nv30/nv30_transfer.c, swizzle2d_ptr), also in
+ * RPCS3 (rpcs3/Emu/RSX/Common/TextureUtils.cpp). The masks are the index bits that hold x and those that hold y, so
+ * the index is brr_deposit(x, mx) | brr_deposit(y, my). lw and lh are at most 13. */
+void brr_swizzle_masks(uint32_t lw, uint32_t lh, uint32_t* mx, uint32_t* my);
+
+/* The low bits of `v` spread over the set bits of `mask`, lowest first; brr_extract takes them back. */
+uint32_t brr_deposit(uint32_t v, uint32_t mask);
+uint32_t brr_extract(uint32_t i, uint32_t mask);
+
 /* A 64-bit hash of guest bytes, to see whether memory changed since the renderer last looked. */
 uint64_t brr_hash(const uint8_t* p, size_t n);
 
