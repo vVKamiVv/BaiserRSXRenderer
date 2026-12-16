@@ -289,6 +289,24 @@ static void upload_rect(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint
     SDL_ReleaseGPUTransferBuffer(r->dev, tb);
 }
 
+/* The target's drawn bounds, from its rows. */
+static void drawn_bounds(target* t)
+{
+    t->dx0 = t->dy0 = t->dx1 = t->dy1 = 0;
+    for (uint32_t y = 0; y < t->height; y++) {
+        const row_state* rs = &t->rows[y];
+        if (!rs->x1) continue;
+        if (!t->dx1) {
+            t->dx0 = rs->x0;
+            t->dx1 = rs->x1;
+            t->dy0 = y;
+        }
+        t->dx0 = SDL_min(t->dx0, rs->x0);
+        t->dx1 = SDL_max(t->dx1, rs->x1);
+        t->dy1 = y + 1;
+    }
+}
+
 /* Remember rows [y0, y1) of guest memory as they are now; `mem` is row y0. */
 static void remember(target* t, const uint8_t* mem, uint32_t y0, uint32_t y1)
 {
@@ -323,13 +341,17 @@ static void validate(brr* r, target* t)
     if (!mem) return;
     const uint32_t rb = row_bytes(t);
     uint32_t run = UINT32_MAX;
+    int undrawn = 0;
     for (uint32_t y = 0; y <= t->height; y++) {
         int changed = 0;
         if (y < t->height) {
             const uint64_t h = brr_hash(mem + (size_t)y * t->pitch, rb);
             changed = h != t->rows[y].hash;
             t->rows[y].hash = h;
-            if (changed) t->rows[y].x0 = t->rows[y].x1 = 0; /* the row is memory's now */
+            if (changed && t->rows[y].x1) {
+                t->rows[y].x0 = t->rows[y].x1 = 0; /* the row is memory's now */
+                undrawn = 1;
+            }
         }
         if (changed && run == UINT32_MAX) run = y;
         if (!changed && run != UINT32_MAX) {
@@ -337,6 +359,7 @@ static void validate(brr* r, target* t)
             run = UINT32_MAX;
         }
     }
+    if (undrawn) drawn_bounds(t);
 }
 
 /* What the GPU drew into each of `ts` that guest memory doesn't have yet, written back in one batch. When anything
@@ -577,20 +600,21 @@ typedef struct span_rect {
  * renderer upload millions of times. shortcut: that rectangle may cover pixels the GPU drew and the write didn't. */
 #define BRR_MAX_WRITE_RECTS 64u
 
-/* Where no row of the rectangle holds pixels the GPU drew, whole rows come from memory, so other writes to those rows
- * since the last look come too. shortcut: next to drawn pixels only the written ones do, and a row's earlier writes
- * by something else elsewhere in it are taken as seen. */
+/* Rows of the rectangle that hold no pixels the GPU drew come from memory whole, so other writes to them since the
+ * last look come too; drawn rows take only the written pixels. shortcut: in a drawn row, earlier writes by something
+ * else elsewhere in it are taken as seen. */
 static void upload_written(brr* r, target* t, const span_rect* q)
 {
     const uint8_t* mem = target_mem(r, t, q->y0, q->y1 - q->y0, 1);
     if (!mem) return;
-    uint32_t x0 = q->x0, x1 = q->x1, y = q->y0;
-    while (y < q->y1 && !t->rows[y].x1) y++;
-    if (y == q->y1) {
-        x0 = 0;
-        x1 = t->width;
+    for (uint32_t y = q->y0; y < q->y1;) {
+        const int drawn = t->rows[y].x1 != 0;
+        uint32_t end = y + 1;
+        while (end < q->y1 && (t->rows[end].x1 != 0) == drawn) end++;
+        const uint32_t x0 = drawn ? q->x0 : 0, x1 = drawn ? q->x1 : t->width;
+        upload_rect(r, t, mem + (size_t)(y - q->y0) * t->pitch + (size_t)x0 * t->fmt->bpp, x0, y, x1, end);
+        y = end;
     }
-    upload_rect(r, t, mem + (size_t)x0 * t->fmt->bpp, x0, q->y0, x1, q->y1);
     if (t->known) remember(t, mem, q->y0, q->y1);
 }
 
@@ -930,13 +954,14 @@ static void hook_guest_wrote(void* user, uint32_t location, uint32_t offset, uin
                              uint32_t rows)
 {
     brr* r = (brr*)user;
-    take_flips(r);
+    /* The bytes are in memory already: the targets take them before a queued flip can look at either. */
     const uint64_t size = span_of(pitch, rbytes, rows);
     for (uint32_t i = 0; i < r->ntargets; i++)
         if (overlaps(&r->targets[i], location, offset, size))
             wrote_into(r, &r->targets[i], offset, pitch, rbytes, rows);
     const uint32_t w[5] = {location, offset, pitch, rbytes, rows};
     record(r, BRR_REC_GUEST_WROTE, w, 5, NULL, 0);
+    take_flips(r);
 }
 
 /* An SPU wrote guest memory. It comes from an SPU thread, where no GPU work can be done, and names a guest address
