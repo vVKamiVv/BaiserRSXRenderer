@@ -10,6 +10,7 @@
 #include "brr/brr.h"
 #include "brr/capture.h"
 #include "rsx_dispatch.h"
+#include "shaders/shaders.h"
 #include "surface.h"
 
 #include <SDL3/SDL.h>
@@ -38,6 +39,19 @@
 #define REG_PITCH_D        0x0284
 #define REG_SCISSOR_H      0x08C0
 #define REG_SCISSOR_V      0x08C4
+#define REG_CONTROL0       0x03B0 /* bit 12: float depth (RPCS3, rpcs3/Emu/RSX/rsx_decode.h) */
+
+/* Depth-target pipelines, by what they do (the shaders are in src/shaders): */
+enum {
+    ZS_CLEAR_Z,                    /* depth clear */
+    ZS_CLEAR_S,                    /* stencil clear */
+    ZS_CLEAR_ZS,                   /* both */
+    ZS_LOAD,                       /* guest depth in, stencil to 0 */
+    ZS_LOAD_BIT0,                  /* + i: stencil bit i in */
+    ZS_PACK_BIT0 = ZS_LOAD_BIT0 + 8, /* + i: stencil bit i out, into an R8 colour target */
+    ZS_KINDS = ZS_PACK_BIT0 + 8
+};
+#define ZS_FORMATS 4 /* D16, D32, D24S8 and D32S8 */
 
 /* One row of a target: guest memory as the renderer last saw it, and the pixels [x0, x1) the GPU drew that guest
  * memory doesn't have yet (none while x1 is 0). */
@@ -78,6 +92,16 @@ struct brr {
     /* 1x1 textures, one per format, cleared and blitted for clears smaller than the target */
     SDL_GPUTexture* paint[BRR_MAX_PAINT];
     SDL_GPUTextureFormat paint_fmt[BRR_MAX_PAINT];
+
+    /* Depth targets go through shaders, since SDL3 copies no depth or stencil between textures and memory. Made at
+     * the first depth clear: zs_state 1 when ready, -1 when this GPU can't have them. */
+    int zs_state;
+    int no_d24s8;
+    SDL_GPUShader* sh[4]; /* fullscreen, const, load, pack */
+    SDL_GPUSampler* nearest;
+    SDL_GPUGraphicsPipeline* pack_pipe;
+    SDL_GPUTextureFormat zs_fmt[ZS_FORMATS];
+    SDL_GPUGraphicsPipeline* zs_pipe[ZS_FORMATS][ZS_KINDS];
 
     target targets[BRR_MAX_TARGETS];
     uint32_t ntargets;
@@ -152,11 +176,24 @@ static void submit_and_wait(brr* r)
     }
 }
 
+static int is_zs(SDL_GPUTextureFormat f)
+{
+    return f >= SDL_GPU_TEXTUREFORMAT_D16_UNORM && f <= SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
+}
+
+/* Integer textures are only drawn into and downloaded: Direct3D 12 can't sample them. */
+static SDL_GPUTextureUsageFlags usage_of(SDL_GPUTextureFormat f)
+{
+    if (f == SDL_GPU_TEXTUREFORMAT_R32_UINT) return SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    return (is_zs(f) ? SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET : SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) |
+           SDL_GPU_TEXTUREUSAGE_SAMPLER;
+}
+
 static SDL_GPUTexture* new_texture(brr* r, SDL_GPUTextureFormat format, uint32_t w, uint32_t h)
 {
-    const SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    const SDL_GPUTextureUsageFlags usage = usage_of(format);
     if (!SDL_GPUTextureSupportsFormat(r->dev, format, SDL_GPU_TEXTURETYPE_2D, usage)) {
-        SDL_SetError("texture format %d is not a colour target on this GPU", (int)format);
+        SDL_SetError("texture format %d can't be a render target on this GPU", (int)format);
         return NULL;
     }
     SDL_GPUTextureCreateInfo ci;
@@ -250,9 +287,316 @@ static int target_clean(brr* r, const target* t)
            r->clean_since(r->guest_user, t->location, t->offset, (uint32_t)target_span(t), t->epoch);
 }
 
+/* ---- depth targets ------------------------------------------------------------------------------------------ */
+
+/* The shaders, a sampler for texel reads and D24S8's support, once. Shaders come as DXIL or SPIR-V. */
+static int zs_init(brr* r)
+{
+    if (r->zs_state) return r->zs_state > 0;
+    r->zs_state = -1;
+    const SDL_GPUShaderFormat have = SDL_GetGPUShaderFormats(r->dev);
+    const int spv = (have & SDL_GPU_SHADERFORMAT_SPIRV) != 0;
+    if (!spv && !(have & SDL_GPU_SHADERFORMAT_DXIL)) {
+        fprintf(stderr, "[brr] depth targets need DXIL or SPIR-V shaders; depth and stencil clears are skipped\n");
+        return 0;
+    }
+    static const struct {
+        const unsigned char *dxil, *spv;
+        size_t ndxil, nspv;
+        SDL_GPUShaderStage stage;
+        Uint32 samplers;
+    } k[4] = {
+        {brr_sh_fullscreen_dxil, brr_sh_fullscreen_spv, sizeof brr_sh_fullscreen_dxil, sizeof brr_sh_fullscreen_spv,
+         SDL_GPU_SHADERSTAGE_VERTEX, 0},
+        {brr_sh_const_dxil, brr_sh_const_spv, sizeof brr_sh_const_dxil, sizeof brr_sh_const_spv,
+         SDL_GPU_SHADERSTAGE_FRAGMENT, 0},
+        {brr_sh_load_dxil, brr_sh_load_spv, sizeof brr_sh_load_dxil, sizeof brr_sh_load_spv,
+         SDL_GPU_SHADERSTAGE_FRAGMENT, 2},
+        {brr_sh_pack_dxil, brr_sh_pack_spv, sizeof brr_sh_pack_dxil, sizeof brr_sh_pack_spv,
+         SDL_GPU_SHADERSTAGE_FRAGMENT, 1},
+    };
+    for (int i = 0; i < 4; i++) {
+        SDL_GPUShaderCreateInfo ci;
+        SDL_zero(ci);
+        ci.code = spv ? k[i].spv : k[i].dxil;
+        ci.code_size = spv ? k[i].nspv : k[i].ndxil;
+        ci.entrypoint = "main";
+        ci.format = spv ? SDL_GPU_SHADERFORMAT_SPIRV : SDL_GPU_SHADERFORMAT_DXIL;
+        ci.stage = k[i].stage;
+        ci.num_samplers = k[i].samplers;
+        ci.num_uniform_buffers = k[i].stage == SDL_GPU_SHADERSTAGE_FRAGMENT;
+        r->sh[i] = SDL_CreateGPUShader(r->dev, &ci);
+        if (!r->sh[i]) {
+            fprintf(stderr, "[brr] depth-target shader %d: %s\n", i, SDL_GetError());
+            return 0;
+        }
+    }
+    SDL_GPUSamplerCreateInfo si;
+    SDL_zero(si);
+    si.min_filter = si.mag_filter = SDL_GPU_FILTER_NEAREST;
+    si.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+    si.address_mode_u = si.address_mode_v = si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    r->nearest = SDL_CreateGPUSampler(r->dev, &si);
+    if (!r->nearest) return 0;
+    /* D24S8 is optional on some GPUs; D32S8 holds Z24S8 there (docs/plan.md, "SDL3's GPU API"). */
+    r->no_d24s8 = !SDL_GPUTextureSupportsFormat(r->dev, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT,
+                                                SDL_GPU_TEXTURETYPE_2D,
+                                                usage_of(SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT));
+    r->zs_state = 1;
+    return 1;
+}
+
+static int has_stencil(SDL_GPUTextureFormat f)
+{
+    return f == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT || f == SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
+}
+
+/* The pipeline of `kind` for a depth texture format, made at first use. */
+static SDL_GPUGraphicsPipeline* zs_pipe(brr* r, SDL_GPUTextureFormat fmt, int kind)
+{
+    uint32_t i = 0;
+    while (i < ZS_FORMATS && r->zs_fmt[i] && r->zs_fmt[i] != fmt) i++;
+    if (i == ZS_FORMATS) return NULL;
+    r->zs_fmt[i] = fmt;
+    if (r->zs_pipe[i][kind]) return r->zs_pipe[i][kind];
+
+    SDL_GPUGraphicsPipelineCreateInfo pi;
+    SDL_GPUColorTargetDescription ct;
+    SDL_zero(pi);
+    SDL_zero(ct);
+    pi.vertex_shader = r->sh[0];
+    pi.fragment_shader = kind >= ZS_LOAD && kind < ZS_PACK_BIT0 ? r->sh[2] : r->sh[1];
+    pi.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    SDL_GPUDepthStencilState* ds = &pi.depth_stencil_state;
+    /* Depth writes need the depth test on; ALWAYS passes everything. */
+    ds->enable_depth_test = ds->enable_depth_write = kind == ZS_CLEAR_Z || kind == ZS_CLEAR_ZS || kind == ZS_LOAD;
+    ds->compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+    ds->enable_stencil_test = has_stencil(fmt) && kind != ZS_CLEAR_Z;
+    SDL_GPUStencilOpState so;
+    so.fail_op = so.depth_fail_op = SDL_GPU_STENCILOP_KEEP;
+    so.pass_op = SDL_GPU_STENCILOP_REPLACE;
+    so.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+    ds->compare_mask = ds->write_mask = 0xFF;
+    if (kind >= ZS_LOAD_BIT0 && kind < ZS_PACK_BIT0) ds->write_mask = (Uint8)(1u << (kind - ZS_LOAD_BIT0));
+    if (kind >= ZS_PACK_BIT0) {
+        /* Passes where the bit is set, each adding the bit's value to the R8 target. */
+        so.pass_op = SDL_GPU_STENCILOP_KEEP;
+        so.compare_op = SDL_GPU_COMPAREOP_EQUAL;
+        ds->compare_mask = (Uint8)(1u << (kind - ZS_PACK_BIT0));
+        ds->write_mask = 0;
+        ct.format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+        ct.blend_state.enable_blend = true;
+        ct.blend_state.src_color_blendfactor = ct.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        ct.blend_state.src_alpha_blendfactor = ct.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        ct.blend_state.color_blend_op = ct.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        pi.target_info.color_target_descriptions = &ct;
+        pi.target_info.num_color_targets = 1;
+    }
+    ds->front_stencil_state = ds->back_stencil_state = so;
+    pi.target_info.has_depth_stencil_target = true;
+    pi.target_info.depth_stencil_format = fmt;
+    r->zs_pipe[i][kind] = SDL_CreateGPUGraphicsPipeline(r->dev, &pi);
+    if (!r->zs_pipe[i][kind]) fprintf(stderr, "[brr] depth-target pipeline %d: %s\n", kind, SDL_GetError());
+    return r->zs_pipe[i][kind];
+}
+
+/* The pipeline that writes a depth texture's depth as guest bits into an R32_UINT target. */
+static SDL_GPUGraphicsPipeline* pack_pipe(brr* r)
+{
+    if (r->pack_pipe) return r->pack_pipe;
+    SDL_GPUGraphicsPipelineCreateInfo pi;
+    SDL_GPUColorTargetDescription ct;
+    SDL_zero(pi);
+    SDL_zero(ct);
+    pi.vertex_shader = r->sh[0];
+    pi.fragment_shader = r->sh[3];
+    pi.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    ct.format = SDL_GPU_TEXTUREFORMAT_R32_UINT;
+    pi.target_info.color_target_descriptions = &ct;
+    pi.target_info.num_color_targets = 1;
+    r->pack_pipe = SDL_CreateGPUGraphicsPipeline(r->dev, &pi);
+    if (!r->pack_pipe) fprintf(stderr, "[brr] depth write-back pipeline: %s\n", SDL_GetError());
+    return r->pack_pipe;
+}
+
+/* One draw of the full-target triangle over [x0, x1) x [y0, y1) of a w x h pass. */
+static void zs_draw(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* p, uint32_t w, uint32_t h, uint32_t x0,
+                    uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    const SDL_GPUViewport vp = {0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f};
+    const SDL_Rect sc = {(int)x0, (int)y0, (int)(x1 - x0), (int)(y1 - y0)};
+    SDL_BindGPUGraphicsPipeline(pass, p);
+    SDL_SetGPUViewport(pass, &vp);
+    SDL_SetGPUScissor(pass, &sc);
+    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+}
+
+static SDL_GPURenderPass* zs_pass(brr* r, const target* t, SDL_GPULoadOp load, const SDL_GPUColorTargetInfo* ct)
+{
+    SDL_GPUDepthStencilTargetInfo dt;
+    SDL_zero(dt);
+    dt.texture = t->tex;
+    dt.load_op = dt.stencil_load_op = load;
+    dt.store_op = dt.stencil_store_op = SDL_GPU_STOREOP_STORE;
+    return cmd(r) ? SDL_BeginGPURenderPass(cmd(r), ct, ct ? 1 : 0, &dt) : NULL;
+}
+
+/* A guest depth word's depth and stencil: Z16 is all depth, Z24S8 depth << 8 | stencil. The clear value is one. */
+static uint32_t zs_depth(const brr_surface_format* f, uint32_t word) { return f->bpp == 2 ? word & 0xFFFFu : word >> 8; }
+
+/* CLEAR_SURFACE's depth and stencil over [x0, x1) x [y0, y1): the clear value's bits, as recorded on a PS3. */
+static int zs_clear(brr* r, target* t, int z, int s, uint32_t raw, uint32_t x0, uint32_t y0, uint32_t x1,
+                    uint32_t y1)
+{
+    s = s && t->fmt->stencil;
+    if (!z && !s) return 0;
+    SDL_GPUGraphicsPipeline* p = zs_pipe(r, t->fmt->sdl, z && s ? ZS_CLEAR_ZS : z ? ZS_CLEAR_Z : ZS_CLEAR_S);
+    SDL_GPURenderPass* pass = p ? zs_pass(r, t, SDL_GPU_LOADOP_LOAD, NULL) : NULL;
+    if (!pass) return 0;
+    const struct {
+        float colour[4], depth, pad[3];
+    } u = {{0}, brr_depth_to_host(t->fmt, zs_depth(t->fmt, raw)), {0}};
+    SDL_PushGPUFragmentUniformData(cmd(r), 0, &u, sizeof u);
+    SDL_SetGPUStencilReference(pass, (Uint8)raw);
+    zs_draw(pass, p, t->width, t->height, x0, y0, x1, y1);
+    SDL_EndGPURenderPass(pass);
+    return 1;
+}
+
+static uint32_t get_be(const uint8_t* p, uint32_t bpp)
+{
+    return bpp == 2 ? ((uint32_t)p[0] << 8) | p[1]
+                    : ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Guest memory into pixels [x0, x1) of rows [y0, y1) of a depth target; `mem` is pixel (x0, y0). The host depth
+ * values and stencil bytes go up as two textures of the rectangle, and draws write them into the target. */
+static void zs_load(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    const uint32_t w = x1 - x0, h = y1 - y0, bpp = t->fmt->bpp;
+    SDL_GPUTexture* zt = new_texture(r, SDL_GPU_TEXTUREFORMAT_R32_FLOAT, w, h);
+    SDL_GPUTexture* st = new_texture(r, SDL_GPU_TEXTUREFORMAT_R8_UNORM, w, h);
+    SDL_GPUTransferBufferCreateInfo ti;
+    SDL_zero(ti);
+    ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    ti.size = w * h * 5u; /* at most 8192 x 8192 x 5 bytes */
+    SDL_GPUTransferBuffer* tb = zt && st ? SDL_CreateGPUTransferBuffer(r->dev, &ti) : NULL;
+    uint8_t* dst = tb ? (uint8_t*)SDL_MapGPUTransferBuffer(r->dev, tb, false) : NULL;
+    SDL_GPUGraphicsPipeline* p0 = dst ? zs_pipe(r, t->fmt->sdl, ZS_LOAD) : NULL;
+    if (!p0) {
+        if (dst) SDL_UnmapGPUTransferBuffer(r->dev, tb);
+        fprintf(stderr, "[brr] depth target load %ux%u: %s\n", w, h, SDL_GetError());
+    } else {
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                const uint32_t word = get_be(mem + (size_t)y * t->pitch + (size_t)x * bpp, bpp);
+                const float z = brr_depth_to_host(t->fmt, zs_depth(t->fmt, word));
+                memcpy(dst + ((size_t)y * w + x) * 4u, &z, 4);
+                dst[(size_t)w * h * 4u + (size_t)y * w + x] = t->fmt->stencil ? (uint8_t)word : 0;
+            }
+        SDL_UnmapGPUTransferBuffer(r->dev, tb);
+        SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd(r));
+        for (int i = 0; i < 2; i++) {
+            SDL_GPUTextureTransferInfo src;
+            SDL_GPUTextureRegion region;
+            SDL_zero(src);
+            SDL_zero(region);
+            src.transfer_buffer = tb;
+            src.offset = i ? w * h * 4u : 0;
+            src.pixels_per_row = w;
+            src.rows_per_layer = h;
+            region.texture = i ? st : zt;
+            region.w = w;
+            region.h = h;
+            region.d = 1;
+            SDL_UploadToGPUTexture(cp, &src, &region, false);
+        }
+        SDL_EndGPUCopyPass(cp);
+        SDL_GPURenderPass* pass = zs_pass(r, t, SDL_GPU_LOADOP_LOAD, NULL);
+        if (pass) {
+            const SDL_GPUTextureSamplerBinding b[2] = {{zt, r->nearest}, {st, r->nearest}};
+            SDL_BindGPUFragmentSamplers(pass, 0, b, 2);
+            for (uint32_t i = 0; i <= (t->fmt->stencil ? 8u : 0u); i++) {
+                const struct {
+                    int32_t origin[2];
+                    uint32_t bit, pad;
+                } u = {{(int32_t)x0, (int32_t)y0}, i ? 1u << (i - 1) : 0u, 0};
+                SDL_GPUGraphicsPipeline* p = i ? zs_pipe(r, t->fmt->sdl, ZS_LOAD_BIT0 + (int)i - 1) : p0;
+                if (!p) break;
+                SDL_PushGPUFragmentUniformData(cmd(r), 0, &u, sizeof u);
+                SDL_SetGPUStencilReference(pass, i ? 0xFF : 0x00);
+                zs_draw(pass, p, t->width, t->height, x0, y0, x1, y1);
+            }
+            SDL_EndGPURenderPass(pass);
+        }
+    }
+    if (tb) SDL_ReleaseGPUTransferBuffer(r->dev, tb);
+    if (zt) SDL_ReleaseGPUTexture(r->dev, zt);
+    if (st) SDL_ReleaseGPUTexture(r->dev, st);
+}
+
+/* A depth target's drawn bounds as guest bits for write-back: depth into out[0] (R32_UINT), stencil into out[1]
+ * (R8_UNORM, for formats with stencil), both sized to the bounds' far corner so they line up with the target. */
+static int zs_pack(brr* r, target* t, SDL_GPUTexture* out[2])
+{
+    const uint32_t w = t->dx1, h = t->dy1;
+    SDL_GPUGraphicsPipeline* pp = pack_pipe(r);
+    out[0] = pp ? new_texture(r, SDL_GPU_TEXTUREFORMAT_R32_UINT, w, h) : NULL;
+    out[1] = out[0] && t->fmt->stencil ? new_texture(r, SDL_GPU_TEXTUREFORMAT_R8_UNORM, w, h) : NULL;
+    if (!out[0] || (t->fmt->stencil && !out[1])) {
+        fprintf(stderr, "[brr] depth target write-back %ux%u: %s\n", w, h, SDL_GetError());
+        return 0;
+    }
+    SDL_GPUColorTargetInfo ct;
+    SDL_zero(ct);
+    ct.texture = out[0];
+    ct.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    ct.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd(r), &ct, 1, NULL);
+    if (!pass) return 0;
+    const SDL_GPUTextureSamplerBinding b = {t->tex, r->nearest};
+    const uint32_t u[4] = {t->fmt->zeta - 1u, 0, 0, 0};
+    SDL_BindGPUFragmentSamplers(pass, 0, &b, 1);
+    SDL_PushGPUFragmentUniformData(cmd(r), 0, u, sizeof u);
+    zs_draw(pass, pp, w, h, t->dx0, t->dy0, t->dx1, t->dy1);
+    SDL_EndGPURenderPass(pass);
+    if (!t->fmt->stencil) return 1;
+    ct.texture = out[1];
+    ct.load_op = SDL_GPU_LOADOP_CLEAR;
+    pass = zs_pass(r, t, SDL_GPU_LOADOP_LOAD, &ct);
+    if (!pass) return 0;
+    SDL_SetGPUStencilReference(pass, 0xFF);
+    for (uint32_t i = 0; i < 8; i++) {
+        SDL_GPUGraphicsPipeline* p = zs_pipe(r, t->fmt->sdl, ZS_PACK_BIT0 + (int)i);
+        if (!p) break;
+        const float u2[8] = {(float)(1u << i) / 255.0f, 0, 0, 0, 0, 0, 0, 0};
+        SDL_PushGPUFragmentUniformData(cmd(r), 0, u2, sizeof u2);
+        zs_draw(pass, p, w, h, t->dx0, t->dy0, t->dx1, t->dy1);
+    }
+    SDL_EndGPURenderPass(pass);
+    return 1;
+}
+
+/* `n` pixels of a depth target's write-back into guest memory: `i` is the first one's index in the w x h download,
+ * which holds the depth words, then the stencil bytes. */
+static void zs_to_mem(const brr_surface_format* f, const uint8_t* src, uint32_t w, uint32_t h, size_t i, uint8_t* mem,
+                      uint32_t n)
+{
+    for (uint32_t k = 0; k < n; k++, mem += f->bpp) {
+        uint32_t d;
+        memcpy(&d, src + (i + k) * 4u, 4);
+        const uint32_t word = f->stencil ? (d << 8) | src[(size_t)w * h * 4u + i + k] : d;
+        for (uint32_t b = 0; b < f->bpp; b++) mem[b] = (uint8_t)(word >> (8 * (f->bpp - 1 - b)));
+    }
+}
+
 /* Guest memory into pixels [x0, x1) of rows [y0, y1). `mem` is pixel (x0, y0), with rows the target's pitch apart. */
 static void upload_rect(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
+    if (t->fmt->zeta) {
+        zs_load(r, t, mem, x0, y0, x1, y1);
+        return;
+    }
     const uint32_t w = x1 - x0, h = y1 - y0, bpp = t->fmt->bpp;
     SDL_GPUTransferBufferCreateInfo ti;
     SDL_zero(ti);
@@ -320,7 +664,9 @@ static void load_target(brr* r, target* t)
     const uint8_t* mem = target_mem(r, t, 0, t->height, 1);
     t->known = mem != NULL;
     if (!mem) {
-        clear_texture(r, t->tex, argb_to_fcolor(0));
+        SDL_GPURenderPass* pass = t->fmt->zeta ? zs_pass(r, t, SDL_GPU_LOADOP_CLEAR, NULL) : NULL;
+        if (pass) SDL_EndGPURenderPass(pass);
+        else if (!t->fmt->zeta) clear_texture(r, t->tex, argb_to_fcolor(0));
         return;
     }
     upload_rect(r, t, mem, 0, 0, t->width, t->height);
@@ -367,40 +713,53 @@ static void validate(brr* r, target* t)
 static void write_back(brr* r, target* const* ts, uint32_t n)
 {
     SDL_GPUTransferBuffer* tbs[BRR_MAX_TARGETS] = {NULL};
+    /* Depth targets go back through textures of guest bits, drawn before the copy pass. */
+    SDL_GPUTexture* packs[BRR_MAX_TARGETS][2] = {{NULL}};
+    int packed[BRR_MAX_TARGETS] = {0};
+    for (uint32_t i = 0; i < n; i++)
+        if (ts[i]->fmt->zeta && ts[i]->dx1 && target_mem(r, ts[i], 0, ts[i]->height, 0))
+            packed[i] = zs_pack(r, ts[i], packs[i]);
     SDL_GPUCopyPass* cp = NULL;
     uint32_t pending = 0;
     for (uint32_t i = 0; i < n; i++) {
         const target* t = ts[i];
-        if (!t->dx1 || !target_mem(r, t, 0, t->height, 0)) continue;
+        if (!t->dx1 || !target_mem(r, t, 0, t->height, 0) || (t->fmt->zeta && !packed[i])) continue;
         if (!cp) cp = cmd(r) ? SDL_BeginGPUCopyPass(cmd(r)) : NULL;
         if (!cp) break;
         const uint32_t w = t->dx1 - t->dx0, h = t->dy1 - t->dy0;
         SDL_GPUTransferBufferCreateInfo ti;
         SDL_zero(ti);
         ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-        ti.size = SDL_max(w * h * t->fmt->bpp, 4u);
+        /* A depth target's download is its depth words, then its stencil bytes. */
+        ti.size = SDL_max(w * h * (t->fmt->zeta ? 4u + t->fmt->stencil : t->fmt->bpp), 4u);
         tbs[i] = SDL_CreateGPUTransferBuffer(r->dev, &ti);
         if (!tbs[i]) {
             fprintf(stderr, "[brr] render target write-back %ux%u: %s\n", w, h, SDL_GetError());
             continue;
         }
-        SDL_GPUTextureRegion region;
-        SDL_GPUTextureTransferInfo dst;
-        SDL_zero(region);
-        SDL_zero(dst);
-        region.texture = t->tex;
-        region.x = t->dx0;
-        region.y = t->dy0;
-        region.w = w;
-        region.h = h;
-        region.d = 1;
-        dst.transfer_buffer = tbs[i];
-        dst.pixels_per_row = w;
-        dst.rows_per_layer = h;
-        SDL_DownloadFromGPUTexture(cp, &region, &dst);
+        for (int k = 0; k < (t->fmt->zeta ? 1 + t->fmt->stencil : 1); k++) {
+            SDL_GPUTextureRegion region;
+            SDL_GPUTextureTransferInfo dst;
+            SDL_zero(region);
+            SDL_zero(dst);
+            region.texture = t->fmt->zeta ? packs[i][k] : t->tex;
+            region.x = t->dx0;
+            region.y = t->dy0;
+            region.w = w;
+            region.h = h;
+            region.d = 1;
+            dst.transfer_buffer = tbs[i];
+            dst.offset = k ? w * h * 4u : 0;
+            dst.pixels_per_row = w;
+            dst.rows_per_layer = h;
+            SDL_DownloadFromGPUTexture(cp, &region, &dst);
+        }
         pending++;
     }
     if (cp) SDL_EndGPUCopyPass(cp);
+    for (uint32_t i = 0; i < n; i++)
+        for (int k = 0; k < 2; k++)
+            if (packs[i][k]) SDL_ReleaseGPUTexture(r->dev, packs[i][k]);
     if (!pending) return;
     submit(r);
     SDL_WaitForGPUIdle(r->dev);
@@ -411,7 +770,7 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
     for (uint32_t i = 0; i < n; i++) {
         if (!tbs[i]) continue;
         target* t = ts[i];
-        const uint32_t w = t->dx1 - t->dx0, bpp = t->fmt->bpp, rb = row_bytes(t);
+        const uint32_t w = t->dx1 - t->dx0, h = t->dy1 - t->dy0, bpp = t->fmt->bpp, rb = row_bytes(t);
         uint8_t* mem = target_mem(r, t, 0, t->height, 0);
         const uint8_t* src = (const uint8_t*)SDL_MapGPUTransferBuffer(r->dev, tbs[i], false);
         if (mem && src) {
@@ -422,8 +781,11 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
                 if (!rs->x1) continue;
                 uint8_t* m = mem + (size_t)y * t->pitch;
                 const int other_wrote = t->known && brr_hash(m, rb) != rs->hash;
-                brr_host_to_mem(t->fmt, src + ((size_t)(y - t->dy0) * w + (rs->x0 - t->dx0)) * bpp,
-                                m + (size_t)rs->x0 * bpp, rs->x1 - rs->x0);
+                const size_t first = (size_t)(y - t->dy0) * w + (rs->x0 - t->dx0);
+                if (t->fmt->zeta)
+                    zs_to_mem(t->fmt, src, w, h, first, m + (size_t)rs->x0 * bpp, rs->x1 - rs->x0);
+                else
+                    brr_host_to_mem(t->fmt, src + first * bpp, m + (size_t)rs->x0 * bpp, rs->x1 - rs->x0);
                 if (other_wrote) t->stale = 1;
                 else if (t->known) rs->hash = brr_hash(m, rb);
                 rs->x0 = rs->x1 = 0;
@@ -498,7 +860,8 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
         return NULL;
     }
     target* t = find_target(r, location, offset);
-    if (t && (t->fmt != fmt || t->pitch != pitch)) {
+    /* A depth target that grows goes the same way: SDL3 can't copy part of one depth texture into another. */
+    if (t && (t->fmt != fmt || t->pitch != pitch || (fmt->zeta && (w > t->width || h > t->height)))) {
         write_back(r, &t, 1);
         drop_target(r, t);
         t = NULL;
@@ -702,18 +1065,30 @@ static SDL_GPUTexture* paint_for(brr* r, const brr_surface_format* fmt, SDL_FCol
 
 /* CLEAR_SURFACE. The area is the scissor intersected with the surface clip, as Mesa's nv30 driver bounds a
  * clear with SCISSOR_HORIZ/VERT (src/gallium/drivers/nouveau/nv30/nv30_clear.c). */
+/* The depth and stencil part of CLEAR_SURFACE, into the zeta surface (SURFACE_ZETA_OFFSET, SURFACE_PITCH_Z). */
+static void clear_zeta(brr* r, const rsx_dispatch* rsx, const rsx_dsp_surface* s, u32 mask, u32 x0, u32 y0, u32 x1,
+                       u32 y1)
+{
+    if (!zs_init(r)) return;
+    const brr_surface_format* fmt =
+        brr_zeta_format(s->depth_format, (rsx_dsp_reg(rsx, REG_CONTROL0) >> 12) & 1u, r->no_d24s8);
+    if (!fmt) return; /* no depth surface */
+    target* t = bind_target(r, s->zeta_location, s->zeta_offset, s->zeta_pitch, fmt, s->clip_x + s->clip_w,
+                            s->clip_y + s->clip_h);
+    if (t && zs_clear(r, t, (mask & RSX_CLEAR_DEPTH) != 0, (mask & RSX_CLEAR_STENCIL) != 0,
+                      rsx_dsp_clear_zstencil(rsx), x0, y0, x1, y1))
+        mark_drawn(t, x0, y0, x1, y1);
+}
+
 static void on_clear(void* user, const rsx_dispatch* rsx, u32 mask)
 {
     brr* r = (brr*)user;
-    static int warned_zs, warned_mask;
-    if (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL))
-        warn_once(&warned_zs, "depth and stencil clears are not done yet (step 2: render targets and memory)");
+    static int warned_mask;
     const u32 color_bits = mask & 0xF0u;
-    if (!color_bits) return;
-    if (color_bits != 0xF0u) {
+    if (color_bits && color_bits != 0xF0u)
         warn_once(&warned_mask, "a clear of only some colour channels is not done yet; such clears are skipped");
-        return;
-    }
+    const int zs = (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) != 0, colour = color_bits == 0xF0u;
+    if (!zs && !colour) return;
 
     rsx_dsp_surface s;
     rsx_dsp_get_surface(rsx, &s);
@@ -724,18 +1099,20 @@ static void on_clear(void* user, const rsx_dispatch* rsx, u32 mask)
     const u32 x1 = SDL_min(s.clip_x + s.clip_w, ((sh & 0xFFFFu) + (sh >> 16)) * s.aa_sx);
     const u32 y1 = SDL_min(s.clip_y + s.clip_h, ((sv & 0xFFFFu) + (sv >> 16)) * s.aa_sy);
     const u32 argb = rsx_dsp_clear_color(rsx);
-    r->last_clear = argb;
+    if (colour) r->last_clear = argb;
     if (x1 <= x0 || y1 <= y0) return;
+    if (s.raster_type == 2) {
+        static int warned;
+        warn_once(&warned, "swizzled render targets are not done yet; their clears are skipped");
+        return;
+    }
+    if (zs) clear_zeta(r, rsx, &s, mask, x0, y0, x1, y1);
+    if (!colour) return;
 
     const brr_surface_format* fmt = brr_color_format(s.color_format);
     if (!fmt || !fmt->clears) {
         static int warned;
         warn_once(&warned, "a colour clear of G8B8 or a float surface format is not done yet; it is skipped");
-        return;
-    }
-    if (s.raster_type == 2) {
-        static int warned;
-        warn_once(&warned, "swizzled render targets are not done yet; their clears are skipped");
         return;
     }
     const SDL_FColor c = brr_clear_value(fmt, argb);
@@ -1079,6 +1456,13 @@ void brr_destroy(brr* r)
         if (r->front) SDL_ReleaseGPUTexture(r->dev, r->front);
         for (uint32_t i = 0; i < BRR_MAX_PAINT; i++)
             if (r->paint[i]) SDL_ReleaseGPUTexture(r->dev, r->paint[i]);
+        for (uint32_t i = 0; i < ZS_FORMATS; i++)
+            for (int k = 0; k < ZS_KINDS; k++)
+                if (r->zs_pipe[i][k]) SDL_ReleaseGPUGraphicsPipeline(r->dev, r->zs_pipe[i][k]);
+        if (r->pack_pipe) SDL_ReleaseGPUGraphicsPipeline(r->dev, r->pack_pipe);
+        for (int i = 0; i < 4; i++)
+            if (r->sh[i]) SDL_ReleaseGPUShader(r->dev, r->sh[i]);
+        if (r->nearest) SDL_ReleaseGPUSampler(r->dev, r->nearest);
         if (r->win_claimed) SDL_ReleaseWindowFromGPUDevice(r->dev, r->win);
         SDL_DestroyGPUDevice(r->dev);
     }

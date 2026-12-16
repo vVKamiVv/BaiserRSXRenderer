@@ -1,25 +1,61 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "surface.h"
 
+#include <math.h>
 #include <string.h>
 
 /* RPCS3 keeps the X bits of the X formats at 0 for the Z variants and 1 for the O variants ("Prefix o = 1, z = 0",
  * rpcs3/Emu/RSX/GL/GLRenderTargets.cpp); the names come from NVIDIA's NV30 surface formats. */
 static const brr_surface_format k_formats[] = {
-    {1, SDL_GPU_TEXTUREFORMAT_B5G5R5A1_UNORM, 2, 2, 0x7F, 0x00, 1},      /* X1R5G5B5_Z1R5G5B5 */
-    {2, SDL_GPU_TEXTUREFORMAT_B5G5R5A1_UNORM, 2, 2, 0x7F, 0x80, 1},      /* X1R5G5B5_O1R5G5B5 */
-    {3, SDL_GPU_TEXTUREFORMAT_B5G6R5_UNORM, 2, 2, 0xFF, 0x00, 1},        /* R5G6B5 */
-    {4, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, 4, 4, 0x00, 0x00, 1},      /* X8R8G8B8_Z8R8G8B8 */
-    {5, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, 4, 4, 0x00, 0xFF, 1},      /* X8R8G8B8_O8R8G8B8 */
-    {8, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, 4, 4, 0xFF, 0x00, 1},      /* A8R8G8B8 */
-    {9, SDL_GPU_TEXTUREFORMAT_R8_UNORM, 1, 1, 0xFF, 0x00, 1},            /* B8 */
-    {11, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 8, 2, 0xFF, 0x00, 0}, /* F_W16Z16Y16X16 */
-    {12, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 16, 4, 0xFF, 0x00, 0}, /* F_W32Z32Y32X32 */
-    {13, SDL_GPU_TEXTUREFORMAT_R32_FLOAT, 4, 4, 0xFF, 0x00, 1},          /* F_X32 */
-    {14, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 4, 0x00, 0x00, 1},     /* X8B8G8R8_Z8B8G8R8 */
-    {15, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 4, 0x00, 0xFF, 1},     /* X8B8G8R8_O8B8G8R8 */
-    {16, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 4, 0xFF, 0x00, 1},     /* A8B8G8R8 */
+    {1, SDL_GPU_TEXTUREFORMAT_B5G5R5A1_UNORM, 2, 2, 0x7F, 0x00, 1, 0, 0},     /* X1R5G5B5_Z1R5G5B5 */
+    {2, SDL_GPU_TEXTUREFORMAT_B5G5R5A1_UNORM, 2, 2, 0x7F, 0x80, 1, 0, 0},     /* X1R5G5B5_O1R5G5B5 */
+    {3, SDL_GPU_TEXTUREFORMAT_B5G6R5_UNORM, 2, 2, 0xFF, 0x00, 1, 0, 0},       /* R5G6B5 */
+    {4, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, 4, 4, 0x00, 0x00, 1, 0, 0},     /* X8R8G8B8_Z8R8G8B8 */
+    {5, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, 4, 4, 0x00, 0xFF, 1, 0, 0},     /* X8R8G8B8_O8R8G8B8 */
+    {8, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM, 4, 4, 0xFF, 0x00, 1, 0, 0},     /* A8R8G8B8 */
+    {9, SDL_GPU_TEXTUREFORMAT_R8_UNORM, 1, 1, 0xFF, 0x00, 1, 0, 0},           /* B8 */
+    {11, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 8, 2, 0xFF, 0x00, 0, 0, 0}, /* F_W16Z16Y16X16 */
+    {12, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, 16, 4, 0xFF, 0x00, 0, 0, 0}, /* F_W32Z32Y32X32 */
+    {13, SDL_GPU_TEXTUREFORMAT_R32_FLOAT, 4, 4, 0xFF, 0x00, 1, 0, 0},         /* F_X32 */
+    {14, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 4, 0x00, 0x00, 1, 0, 0},    /* X8B8G8R8_Z8B8G8R8 */
+    {15, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 4, 0x00, 0xFF, 1, 0, 0},    /* X8B8G8R8_O8B8G8R8 */
+    {16, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 4, 4, 0xFF, 0x00, 1, 0, 0},    /* A8B8G8R8 */
 };
+
+static const brr_surface_format k_zeta[] = {
+    {0, SDL_GPU_TEXTUREFORMAT_D16_UNORM, 2, 2, 0xFF, 0x00, 1, 1, 0},         /* Z16 */
+    {0, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, 4, 4, 0xFF, 0x00, 1, 2, 1}, /* Z24S8 */
+    {0, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, 2, 2, 0xFF, 0x00, 1, 3, 0},         /* Z16, float */
+    {0, SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT, 4, 4, 0xFF, 0x00, 1, 4, 1}, /* Z24S8, float */
+    {0, SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT, 4, 4, 0xFF, 0x00, 1, 2, 1}, /* Z24S8 without D24S8 */
+};
+
+const brr_surface_format* brr_zeta_format(uint32_t depth, int is_float, int no_d24s8)
+{
+    if (depth != 1 && depth != 2) return NULL;
+    if (is_float) return &k_zeta[depth == 1 ? 2 : 3];
+    return depth == 1 ? &k_zeta[0] : &k_zeta[no_d24s8 ? 4 : 1];
+}
+
+float brr_depth_to_host(const brr_surface_format* f, uint32_t depth)
+{
+    switch (f->zeta) {
+    case 1:
+        return (float)(depth / 65535.0);
+    case 2:
+        return (float)(depth / 16777215.0);
+    case 3: { /* 2^(E-16) * (1 + M/4096), and M * 2^-27 for E = 0 */
+        const uint32_t e = (depth >> 12) & 15u, m = depth & 0xFFFu;
+        return ldexpf((float)(m + (e ? 4096u : 0u)), (e ? (int)e : 1) - 28);
+    }
+    default: {
+        const uint32_t bits = depth << 6;
+        float z;
+        memcpy(&z, &bits, 4);
+        return z;
+    }
+    }
+}
 
 const brr_surface_format* brr_color_format(uint32_t rsx)
 {

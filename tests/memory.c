@@ -539,6 +539,199 @@ static void test_span_4gb(void)
     brr_destroy(r);
 }
 
+/* ---- depth targets ------------------------------------------------------------------------------------------ */
+
+/* The depth surface: SURFACE_FORMAT's depth field `zfmt` (1 Z16, 2 Z24S8), float depth when `fp`. */
+static void zeta(brr* r, uint32_t zfmt, int fp, uint32_t loc, uint32_t off, uint32_t pitch, uint32_t w, uint32_t h)
+{
+    method(r, 0x0198, 0xFEED0000u | loc); /* DMA_ZETA */
+    method(r, 0x0214, off);               /* ZETA_OFFSET */
+    method(r, 0x022C, pitch);             /* PITCH_Z */
+    method(r, 0x0200, w << 16);           /* CLIP_H */
+    method(r, 0x0204, h << 16);           /* CLIP_V */
+    method(r, 0x0208, 8u | (zfmt << 5) | (1u << 8));
+    method(r, 0x03B0, fp ? 1u << 12 : 0); /* CONTROL0 */
+    scissor(r, 0, 0, 4095, 4095);
+}
+
+#define ZC_Z 1u
+#define ZC_S 2u
+static void zclear(brr* r, uint32_t raw, uint32_t bits)
+{
+    method(r, 0x1D8C, raw);  /* ZSTENCIL_CLEAR_VALUE */
+    method(r, 0x1D94, bits); /* CLEAR_SURFACE */
+}
+
+static uint32_t get_be(const uint8_t* p, uint32_t bpp)
+{
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < bpp; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+/* What a depth clear leaves in one guest word: the clear value's bits (the low 16 for Z16), with Z24S8's stencil
+ * byte or depth bits kept from memory when only the other is cleared. */
+static uint32_t zcleared(uint32_t bpp, uint32_t mem, uint32_t raw, uint32_t bits)
+{
+    if (bpp == 2) return bits & ZC_Z ? raw & 0xFFFFu : mem;
+    const uint32_t keep = (bits & ZC_Z ? 0u : 0xFFFFFF00u) | (bits & ZC_S ? 0u : 0xFFu);
+    return (mem & keep) | (raw & ~keep);
+}
+
+typedef struct zfmt_case {
+    const char* name;
+    uint32_t zfmt, fp, bpp;
+    uint32_t raw[8];
+} zfmt_case;
+
+/* A small depth target over random bytes, with a 2x2 clear for each value: depth and stencil in the top row of
+ * blocks, depth only and stencil only below. Each clear's bits go back as they are, and the pixels no clear touched
+ * stay. The values reach each encoding's ends: unorm 0 and 1, E4M12 with E = 0 and saturated, E8M16 1, 2 and the
+ * largest below the host's limit. */
+static void test_depth_layouts(void)
+{
+    static const zfmt_case cases[] = {
+        {"Z16", 1, 0, 2, {0x0000, 0x0001, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF, 0xABCD4321u, 0x1234}},
+        {"Z16 float", 1, 1, 2, {0x0000, 0x0001, 0x0ABC, 0x1000, 0xF000, 0xFFFF, 0x4321, 0x7FFF}},
+        {"Z24S8", 2, 0, 4,
+         {0x00000000u, 0x000001FFu, 0x7FFFFF80u, 0x80000040u, 0xFFFFFE01u, 0xFFFFFFFFu, 0x6543215Au, 0x12345678u}},
+        {"Z24S8 float", 2, 1, 4,
+         {0x00000000u, 0x02000011u, 0x7F000080u, 0x800000FFu, 0x7E000040u, 0x6543215Au, 0xFDFFFF22u, 0x3C123433u}},
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        const zfmt_case* f = &cases[c];
+        const uint32_t w = 16, h = 8, off = 0x20000, pitch = w * f->bpp + 16, span = pitch * h;
+        uint8_t* m = g_mem[LOCAL] + off;
+        fill(m, span);
+        if (f->fp && f->bpp == 4)
+            for (uint32_t i = 0; i + 4 <= span; i += 4) {
+                /* the depth bits the host holds exactly (surface.h, brr_depth_to_host) */
+                const uint32_t v = get_be(m + i, 4), d = 0x20000u + (v >> 8) % (0xFE0000u - 0x20000u);
+                put_be(m + i, (d << 8) | (v & 0xFFu), 4);
+            }
+        uint8_t* expect = (uint8_t*)malloc(span);
+        memcpy(expect, m, span);
+        brr* r = make(0);
+        zeta(r, f->zfmt, (int)f->fp, LOCAL, off, pitch, w, h);
+        for (uint32_t i = 0; i < 8; i++) {
+            static const uint32_t rows[3] = {ZC_Z | ZC_S, ZC_Z, ZC_S};
+            for (uint32_t k = 0; k < 3; k++) {
+                const uint32_t x0 = 2 * i, y0 = 3 * k;
+                scissor(r, x0, y0, 2, 2);
+                zclear(r, f->raw[i], rows[k]);
+                for (uint32_t y = y0; y < y0 + 2; y++)
+                    for (uint32_t x = x0; x < x0 + 2; x++) {
+                        uint8_t* p = expect + y * pitch + x * f->bpp;
+                        put_be(p, zcleared(f->bpp, get_be(p, f->bpp), f->raw[i], rows[k]), f->bpp);
+                    }
+            }
+        }
+        label(r);
+        uint32_t bad = 0;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                const uint32_t got = get_be(m + y * pitch + x * f->bpp, f->bpp);
+                const uint32_t want = get_be(expect + y * pitch + x * f->bpp, f->bpp);
+                if (got != want && bad++ < 6) CHECK(0, "%s: (%u, %u) is %08X, expected %08X", f->name, x, y, got, want);
+            }
+        CHECK(!memcmp(m, expect, span), "%s: guest memory differs", f->name);
+        brr_destroy(r);
+        free(expect);
+    }
+}
+
+/* 65536 depth values, or every stencil value, through the GPU and back: a main-memory Z24S8 target is loaded from
+ * memory, and a clear of the stencil alone (or the depth alone) sends the other half back unchanged. */
+static void depth_round_trip(int fp, uint32_t bits)
+{
+    static const uint32_t ends[4] = {0, 1, 0xFFFFFE, 0xFFFFFF};
+    const uint32_t w = 256, h = 256, pitch = w * 4, off = 0;
+    uint8_t* m = g_mem[MAIN] + off;
+    for (uint32_t i = 0; i < w * h; i++) {
+        /* 24-bit float depth: from E8M16's smallest value that is normal on the host to the largest below 1 there */
+        const uint32_t d = fp ? 0x20000u + (uint32_t)(((uint64_t)i * 2654435761u) % (0xFE0000u - 0x20000u))
+                         : i < 4 ? ends[i]
+                                 : (i * 0x1001u + i * i) & 0xFFFFFFu;
+        put_be(m + i * 4, (d << 8) | ((i * 37u) & 0xFFu), 4);
+    }
+    uint8_t* expect = (uint8_t*)malloc(pitch * h);
+    for (uint32_t i = 0; i < w * h; i++) put_be(expect + i * 4, zcleared(4, get_be(m + i * 4, 4), 0xA5A5A5A5u, bits), 4);
+    brr* r = make(0);
+    zeta(r, 2, fp, MAIN, off, pitch, w, h);
+    zclear(r, 0xA5A5A5A5u, bits);
+    label(r);
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < w * h; i++) {
+        const uint32_t got = get_be(m + i * 4, 4), want = get_be(expect + i * 4, 4);
+        if (got != want && bad++ < 4)
+            CHECK(0, "round trip %s: word %u is %08X, expected %08X", fp ? "float" : "unorm", i, got, want);
+    }
+    CHECK(!bad, "round trip %s, clear %u: %u words differ", fp ? "float" : "unorm", bits, bad);
+    brr_destroy(r);
+    free(expect);
+}
+
+static void test_depth_round_trip(void)
+{
+    depth_round_trip(0, ZC_S);
+    depth_round_trip(1, ZC_S);
+    depth_round_trip(0, ZC_Z);
+}
+
+/* Depth memory used as a colour surface: the depth target goes back to memory and the colour target loads it, so
+ * each clear's pixels land and the rest stay. */
+static void test_depth_alias(void)
+{
+    const uint32_t w = 32, h = 16, off = 0x30000, pitch = w * 4, span = pitch * h;
+    uint8_t* m = g_mem[LOCAL] + off;
+    fill(m, span);
+    uint8_t* expect = (uint8_t*)malloc(span);
+    memcpy(expect, m, span);
+    brr* r = make(0);
+    zeta(r, 2, 0, LOCAL, off, pitch, w, h);
+    scissor(r, 0, 0, 8, 8);
+    zclear(r, 0x11223344u, ZC_Z | ZC_S);
+    surface(r, 8, LOCAL, off, pitch, w, h);
+    scissor(r, 16, 8, 8, 8);
+    clear(r, 0xFF00FF00u);
+    label(r);
+    for (uint32_t y = 0; y < 8; y++) fill_value(expect + y * pitch, 8, 0x11223344u);
+    for (uint32_t y = 8; y < 16; y++) fill_value(expect + y * pitch + 16 * 4, 8, 0xFF00FF00u);
+    check_mem("depth then colour at one offset", LOCAL, off, expect, span);
+    brr_destroy(r);
+    free(expect);
+}
+
+/* Something else writes a depth target's memory, reported by the walker or found by hashing: a stencil clear then
+ * sends back the new depth bits, so the target took them. */
+static void test_depth_game_writes(void)
+{
+    for (int hooked = 0; hooked < 2; hooked++) {
+        const uint32_t w = 32, h = 32, off = 0x40000, pitch = w * 4 + 64, span = pitch * h;
+        uint8_t* m = g_mem[LOCAL] + off;
+        fill(m, span);
+        brr* r = make(0);
+        zeta(r, 2, 0, LOCAL, off, pitch, w, h);
+        scissor(r, 0, 0, 2, 2);
+        zclear(r, 0, ZC_Z | ZC_S);
+        for (uint32_t y = 10; y < 20; y++) fill(m + y * pitch + 16, 24 * 4); /* pixels 4-27 of rows 10-19 */
+        if (hooked) cpu_wrote(r, LOCAL, off + 10 * pitch + 16, pitch, 24 * 4, 10);
+        uint8_t* expect = (uint8_t*)malloc(span);
+        memcpy(expect, m, span);
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                uint8_t* p = expect + y * pitch + x * 4;
+                put_be(p, x < 2 && y < 2 ? 0x5Au : zcleared(4, get_be(p, 4), 0x5Au, ZC_S), 4);
+            }
+        scissor(r, 0, 0, 4095, 4095);
+        zclear(r, 0x5Au, ZC_S);
+        label(r);
+        check_mem(hooked ? "depth written by the walker" : "depth written by the game", LOCAL, off, expect, span);
+        brr_destroy(r);
+        free(expect);
+    }
+}
+
 int main(void)
 {
     test_layouts();
@@ -555,6 +748,10 @@ int main(void)
     test_flip_during_write();
     test_write_mixed_rows();
     test_write_alternating_rows();
+    test_depth_layouts();
+    test_depth_round_trip();
+    test_depth_alias();
+    test_depth_game_writes();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
