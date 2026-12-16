@@ -18,6 +18,10 @@ extern uint32_t ppu_vm_size;  /* bytes backed from vm_base; 0 means the whole 4 
 extern uint32_t cellGcmResolveLocated(int local, uint32_t offset);
 extern uint32_t cellGcmResolveIO(uint32_t offset); /* 0 when the 1 MB IO page is not mapped */
 
+/* The RSX's framebuffer memory is the first 252 MB of its 256 MB: the last 4 MB hold its own state (instance memory,
+ * hash table, FIFO context, DMA and graphics objects), which no surface or texture can use. */
+#define RSX_LOCAL_USABLE 0x0FC00000u
+
 static brr* s_brr;
 
 static const uint8_t* guest(void* user, uint32_t location, uint32_t offset, uint32_t size)
@@ -26,6 +30,7 @@ static const uint8_t* guest(void* user, uint32_t location, uint32_t offset, uint
     if (!vm_base || !size) return NULL;
     uint32_t ea;
     if (location == RSX_RAW_LOCATION_LOCAL) {
+        if ((uint64_t)offset + size > RSX_LOCAL_USABLE) return NULL;
         ea = cellGcmResolveLocated(1, offset);
     } else {
         ea = cellGcmResolveIO(offset);
