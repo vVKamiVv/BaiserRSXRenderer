@@ -98,7 +98,7 @@ if(BRR_BUILD_TESTS)
     endforeach()
 
     # A record whose size wraps in 32 bits must be refused, not read past the end of the file.
-    add_test(NAME capture_bad_record COMMAND brr_replay "${CMAKE_BINARY_DIR}/scenes/bad_record.brrc")
+    add_test(NAME capture_bad_record COMMAND brr_replay "${_scene_dir}/bad_record.brrc")
     set_tests_properties(capture_bad_record PROPERTIES FIXTURES_REQUIRED scenes PASS_REGULAR_EXPRESSION "is cut short")
 
     # ps3recomp's own clear scene, through the walker, the hooks and the renderer.
