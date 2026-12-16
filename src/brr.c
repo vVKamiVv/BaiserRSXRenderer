@@ -17,6 +17,10 @@
 #define BRR_MAX_TARGETS 64
 #define BRR_MAX_DISPLAY 8
 #define BRR_MAX_FLIPS   16
+/* Display buffers come from the game: the RSX scans out at most 1920x1080, so anything past this is a bad value. */
+#define BRR_MAX_DISPLAY_DIM 4096u
+/* Surfaces are at most 4096x4096 on the RSX, and an antialiased one is held at up to twice that per axis. */
+#define BRR_MAX_TARGET_DIM 8192u
 
 /* NV4097 registers read here that rsx_dispatch has no getter for. */
 #define REG_SURFACE_FORMAT 0x0208
@@ -189,7 +193,8 @@ static target* find_target(brr* r, uint32_t location, uint32_t offset)
     return NULL;
 }
 
-/* The target at (location, offset), made or grown to at least w x h. Contents survive growing. */
+/* The target at (location, offset), made or grown to at least w x h. Contents survive growing. A target enters the
+ * list only once its texture exists. */
 static target* get_target(brr* r, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t w, uint32_t h)
 {
     target* t = find_target(r, location, offset);
@@ -197,22 +202,27 @@ static target* get_target(brr* r, uint32_t location, uint32_t offset, uint32_t p
         t->pitch = pitch;
         return t;
     }
-    if (!t) {
-        if (r->ntargets == BRR_MAX_TARGETS) {
-            static int full;
-            warn_once(&full, "more render targets than BRR_MAX_TARGETS; the extra ones are not drawn");
-            return NULL;
-        }
-        t = &r->targets[r->ntargets++];
-        SDL_zerop(t);
-        t->location = location;
-        t->offset = offset;
+    if (w > BRR_MAX_TARGET_DIM || h > BRR_MAX_TARGET_DIM) {
+        static int warned;
+        warn_once(&warned, "a render target larger than 8192x8192 was asked for; it is not drawn");
+        return NULL;
     }
-    const uint32_t nw = SDL_max(w, t->width), nh = SDL_max(h, t->height);
+    if (!t && r->ntargets == BRR_MAX_TARGETS) {
+        static int full;
+        warn_once(&full, "more render targets than BRR_MAX_TARGETS; the extra ones are not drawn");
+        return NULL;
+    }
+    const uint32_t nw = t ? SDL_max(w, t->width) : w, nh = t ? SDL_max(h, t->height) : h;
     SDL_GPUTexture* tex = new_texture(r, nw, nh);
     if (!tex) {
         fprintf(stderr, "[brr] render target %ux%u: %s\n", nw, nh, SDL_GetError());
         return NULL;
+    }
+    if (!t) {
+        t = &r->targets[r->ntargets++];
+        SDL_zerop(t);
+        t->location = location;
+        t->offset = offset;
     }
     clear_texture(r, tex, argb_to_fcolor(0));
     if (t->tex) {
@@ -286,9 +296,12 @@ static void on_clear(void* user, const rsx_dispatch* rsx, u32 mask)
 /* The front frame from guest memory, for a display buffer no render target covers: A8R8G8B8, big-endian. */
 static void front_from_guest(brr* r, const display_buffer* d)
 {
+    /* take_flip keeps width and height within BRR_MAX_DISPLAY_DIM, so row_bytes and row_bytes * rows fit in 32 bits;
+     * the span over the game's pitch is checked in 64. */
     const uint32_t rows = d->height, row_bytes = d->width * 4u;
-    const uint8_t* src = (d->pitch >= row_bytes && rows)
-                             ? guest_bytes(r, d->location, d->offset, d->pitch * (rows - 1) + row_bytes)
+    const uint64_t span = (uint64_t)d->pitch * (rows - 1u) + row_bytes;
+    const uint8_t* src = (d->pitch >= row_bytes && span <= 0xFFFFFFFFu)
+                             ? guest_bytes(r, d->location, d->offset, (uint32_t)span)
                              : NULL;
     if (!src) {
         static int warned;
@@ -348,15 +361,22 @@ static void take_flip(brr* r, uint32_t id)
         warn_once(&warned, "a flip names a display buffer that was never set; it is ignored");
         return;
     }
+    if (d.width > BRR_MAX_DISPLAY_DIM || d.height > BRR_MAX_DISPLAY_DIM) {
+        static int warned;
+        warn_once(&warned, "a flip names a display buffer larger than 4096x4096; it is ignored");
+        return;
+    }
     if (!r->front || r->front_w != d.width || r->front_h != d.height) {
         if (r->front) SDL_ReleaseGPUTexture(r->dev, r->front);
         r->front = new_texture(r, d.width, d.height);
-        r->front_w = d.width;
-        r->front_h = d.height;
         if (!r->front) {
             fprintf(stderr, "[brr] display frame %ux%u: %s\n", d.width, d.height, SDL_GetError());
+            r->front_w = r->front_h = 0;
+            r->has_frame = 0;
             return;
         }
+        r->front_w = d.width;
+        r->front_h = d.height;
     }
     const target* t = find_target(r, d.location, d.offset);
     if (t) {
