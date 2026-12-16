@@ -5,7 +5,7 @@ A GPU renderer for PS3 static recompilations built on
 RSX) to draw, on Direct3D 12, Vulkan or Metal through SDL3's GPU API. It is the PS3 sibling of
 [BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer), which does the same for PSP recomps.
 
-> **Early stage: it cannot draw a game yet.** Step 1 of [docs/plan.md](docs/plan.md) and the first two parts of
+> **Early stage: it cannot draw a game yet.** Step 1 of [docs/plan.md](docs/plan.md) and the first three parts of
 > step 2 are done. The renderer fills render targets with one colour, depth or stencil value (a clear), keeps them in
 > step with the PS3's memory, and shows finished frames on screen. Drawing shapes, textures and the game's shaders
 > are later steps of the plan. The plan also lists the gaps in ps3recomp's renderers that this renderer is meant to
@@ -33,6 +33,10 @@ So far it handles clears, presenting the frame, and keeping render targets (the 
 with the PS3's memory:
 - colour targets, and depth and stencil targets: the images in which the RSX keeps how far away each pixel is
   (depth) and a per-pixel mask that limits where it draws (stencil);
+- swizzled targets, colour and depth. A swizzled target does not store its pixels row by row. It packs them into one
+  block in Morton order: the bits of each pixel's x and y are interleaved, so pixels that are near each other on the
+  surface are near each other in memory. The game sets its size in `SURFACE_FORMAT` (the RSX's surface format
+  setting), and the depth target is swizzled whenever the colour target is;
 - each target is held in a GPU format chosen for its PS3 format, and a depth or stencil clear writes the game's
   clear value into the PS3's memory bit for bit, as a PS3 does;
 - the renderer loads a new target from the PS3's memory, and loads again any rows that something else wrote there;
@@ -43,10 +47,13 @@ SDL3's own copies don't work for depth and stencil, so the renderer moves them b
 with its own shaders (small programs that run on the GPU). These shaders come compiled for Direct3D 12 and Vulkan
 only. On Metal, the renderer prints a message and skips depth and stencil clears.
 
-Still missing from step 2: swizzled targets (stored in the RSX's swizzled pixel order rather than row by row), the
-`G8B8` colour format, clears of the two float colour formats, and doing the work of the RSX's 2D engines (which
-copy and scale images) and of NV0039 (a memory-to-memory copy) on the GPU. Draws come in step 3, and the rest in
-later steps. [docs/building.md](docs/building.md#render-targets-and-guest-memory) explains the details.
+Swizzled targets don't work yet for antialiased surfaces or for the two float colour formats (`F_W16Z16Y16X16`
+and `F_W32Z32Y32X32`). The renderer skips them and prints a warning the first time.
+
+Still missing from step 2: the `G8B8` colour format, clears of the two float colour formats, and doing the work of
+the RSX's 2D engines (which copy and scale images) and of NV0039 (a memory-to-memory copy) on the GPU. Draws come in
+step 3, and the rest in later steps. [docs/building.md](docs/building.md#render-targets-and-guest-memory) explains
+the details.
 
 This repository holds two patches for ps3recomp, in [patches/](patches/README.md):
 - the first adds a hook table (`rsx_raw_hooks`) that passes the renderer those methods;
@@ -88,7 +95,10 @@ The renderer is tested without any game:
 - **Memory test.** [tests/memory.c](tests/memory.c) keeps a stand-in for the PS3's memory inside the test program.
   It checks that colour and depth targets load from that memory, take what something else writes there, and are
   written back to it in each format's own byte layout. Every 16-bit depth value, 65536 different 24-bit depth values
-  and every stencil value go through the GPU and come back unchanged.
+  and every stencil value go through the GPU and come back unchanged. Swizzled colour targets are tested at several
+  sizes, down to 1x1 pixel, in video memory and in main memory, and swizzled 16-bit and 24-bit depth targets too. The
+  test also reuses one stretch of memory for swizzled targets of different sizes and for a row-by-row one, and shows
+  a display buffer that lies over a swizzled target.
 - **Captures and `brr_replay`.** A capture file records everything the renderer receives. `brr_replay` draws a
   capture again and compares the frame with a reference image.
 - **ps3recomp's test harness.** With the patches applied, ps3recomp's own default clear scene runs through
