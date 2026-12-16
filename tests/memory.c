@@ -662,11 +662,37 @@ static void depth_round_trip(int fp, uint32_t bits)
     free(expect);
 }
 
+/* Every 16-bit depth value through the GPU and back: a clear at both ends of each row makes the row's drawn span the
+ * whole row, so the loaded values between the clears go back too and must come back unchanged. */
+static void depth16_round_trip(int fp)
+{
+    const uint32_t w = 256, h = 256, pitch = w * 2, off = 0;
+    uint8_t* m = g_mem[MAIN] + off;
+    for (uint32_t i = 0; i < w * h; i++) put_be(m + i * 2, i, 2);
+    brr* r = make(0);
+    zeta(r, 1, fp, MAIN, off, pitch, w, h);
+    scissor(r, 0, 0, 1, h);
+    zclear(r, 0x1234u, ZC_Z);
+    scissor(r, w - 1, 0, 1, h);
+    zclear(r, 0x1234u, ZC_Z);
+    label(r);
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < w * h; i++) {
+        const uint32_t x = i % w, got = get_be(m + i * 2, 2), want = x == 0 || x == w - 1 ? 0x1234u : i;
+        if (got != want && bad++ < 4)
+            CHECK(0, "16-bit round trip %s: word %u is %04X, expected %04X", fp ? "float" : "unorm", i, got, want);
+    }
+    CHECK(!bad, "16-bit round trip %s: %u words differ", fp ? "float" : "unorm", bad);
+    brr_destroy(r);
+}
+
 static void test_depth_round_trip(void)
 {
     depth_round_trip(0, ZC_S);
     depth_round_trip(1, ZC_S);
     depth_round_trip(0, ZC_Z);
+    depth16_round_trip(0);
+    depth16_round_trip(1);
 }
 
 /* A depth target that grows: what the GPU drew in the smaller one and a clear in the larger one both go back. */
