@@ -1,8 +1,8 @@
 # Plan
 
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
-order. Step 1 (the skeleton) and the first two parts of step 2 (colour targets, then depth and stencil targets) are
-done; see [building.md](building.md) for how to build and test them.
+order. Step 1 (the skeleton) and the first three parts of step 2 (colour targets, depth and stencil targets, then
+swizzled render targets) are done; see [building.md](building.md) for how to build and test them.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
 References under `port/` are to [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) at `1b95f51`.
@@ -231,10 +231,15 @@ the render targets' contents at the start of the frame.
      - the walker's CPU writes copied into the targets over them;
      - labels and reports written only after the GPU work before them has finished;
      - depth and stencil targets (Z16 and Z24S8, each with float depth or not) and their clears, tracked by memory
-       range like colour targets, and moved between the GPU and the PS3's memory by the renderer's own shaders.
+       range like colour targets, and moved between the GPU and the PS3's memory by the renderer's own shaders;
+     - swizzled colour and depth (zeta) targets (`SURFACE_FORMAT` type 2: pixels packed into one block in 2D Morton
+       order, interleaving the bits of `(x, y)` coordinates rather than storing rows in order) up to `8192x8192` for
+       non-antialiased surfaces in formats up to 4 bytes per pixel, with write-back of drawn pixels, each contiguous
+       byte range of a walker write split into aligned power-of-two runs, and write-back and drop when the same memory
+       is reused as a linear target or another swizzled size.
    - Left:
-     - swizzled targets;
-     - G8B8, and clears of the two float formats;
+     - G8B8, clears of the two wide float formats (`F_W16Z16Y16X16` and `F_W32Z32Y32X32`), and swizzled targets for
+       those two formats (which need the 4-byte swizzle unit);
      - the 2D engines and NV0039 on the GPU. Until then, the 2D engines stay CPU copies made by ps3recomp's walker,
        which reports them to the renderer through the `guest_read` and `guest_wrote` hooks.
 3. **Shaders.** The decoder, the intermediate form, the emitter, the interpreter fallback and the disk cache.
@@ -259,6 +264,7 @@ test pinned to the current default, so a later hardware result changes one place
 | 24-bit float depth | E8M16 with bias 127: the fp32 bits shifted right by 7. Depth values above 1 are stored. A clear stores the clear value's bits unchanged. Coded in `brr_depth_to_host` (`src/surface.c`) and `src/shaders/pack.frag.hlsl`; pinned by `tests/memory.c`. | The PS3 output of a depth-format test, posted on RPCS3 issue #19726. RPCS3 PR #19758 changed RPCS3 to match it. |
 | Depth surfaces in guest memory | Each pixel is one big-endian word. Z16: a u16 of unorm16 depth. Z24S8: a u32 with unorm24 depth in bits 31-8 and stencil in bits 7-0. When bit 12 of CONTROL0 (0x03B0) is set, the depth is a float. Z16 then holds E4M12: no sign bit, a 4-bit exponent E, a 12-bit mantissa M and bias 16, worth 2^(E-16)(1 + M/4096), or M * 2^-27 when E is 0. Depth of 1 or more is stored as 0xFFFF, the largest value, just below 1. Z24S8 then holds E8M16 (the row above) in bits 31-8, and the stencil stays in bits 7-0. Coded in `src/surface.c` (`brr_zeta_format`, `brr_depth_to_host`) and `src/shaders/pack.frag.hlsl`; pinned by `tests/memory.c`. | The layouts, both float encodings and E4M12's saturation (depth 1 and 2 both stored as 0xFFFF): the PS3 output of the depth-format test on RPCS3 issue #19726. CONTROL0's bit: RPCS3's `rpcs3/Emu/RSX/rsx_decode.h`, read for the fact only. |
 | Depth and stencil clear value | CLEAR_SURFACE writes ZSTENCIL_CLEAR_VALUE's bits as they are, in all four depth formats: the low 16 bits for Z16, and for Z24S8 bits 31-8 as depth and bits 7-0 as stencil. Depth and stencil are cleared together or alone, over the same area as a colour clear. Z16 has no stencil, so a stencil-only clear of Z16 does nothing. Coded in `zs_clear` (`src/brr.c`) and pinned by `tests/memory.c`. | The same PS3 output on RPCS3 issue #19726: a clear stores the clear value's bits raw in all four formats. |
+| Swizzled render targets | `SURFACE_FORMAT` (`0x0208`) type 2 (bits 8-11). Size is `2^lw` x `2^lh` from bits 16-23 (`lw`) and 24-31 (`lh`), up to `8192x8192`; clears clip to the scissor, surface clip and that size. Surface pitches are ignored: pixels are packed into one run of `width * height * bytes per pixel` bytes in 2D Morton order (interleaving the bits of pixel coordinates `(x, y)` from the lowest bit up, an `x` bit then a `y` bit, while both have bits left, then the longer axis's remaining bits in order). The depth (zeta) surface is swizzled whenever the colour surface is, at the same size with its own pixel size. Antialiased swizzled surfaces and those larger than `8192x8192` are skipped with a warning; formats wider than 4 bytes are skipped with a warning because the 4-byte swizzle unit below is not coded yet. Coded in `brr_swizzle_masks`, `brr_deposit` and `brr_extract` (`src/surface.c`) and `on_clear`, `surface_target`, `bind_target`, `swz_row` and `written_bytes` (`src/brr.c`); pinned by `tests/memory.c`. | Mesa's nv30 driver: `nv30_state_validate.c` sets one type field for colour and zeta and writes the log2 sizes; `nv30_transfer.c` (`swizzle2d_ptr`) gives the Morton order; `nv30_miptree.c` never swizzles an antialiased miptree (surface). RPCS3 (read for facts only): `RSXGraphEngine.cpp` ("packed render", ignoring the surface pitch) and `TextureUtils.cpp` (`calculate_z_index`). No PS3 test recorded. |
 | Swizzle unit for texels wider than 4 bytes | 4-byte words, not whole texels. ps3recomp swizzles whole texels, which is wrong. | RPCS3 PR #18627 made this change and fixed three games. |
 | Tiled main memory | The tile address formula that matches the PS3 dump. RPCS3's formula and ps3recomp's `rsx_tile_address` both match it. The bank comes from bits 4-5 of the tile word. | The formula: a PS3 dump of tiled main memory at pitch 8192, banks 0-3 (RPCS3 PR #19785). The bank bits: RPCS3 PR #20071, which fixed a game. |
 | Colour surfaces in guest memory | Each pixel is one big-endian word: 16 bits for R5G6B5 and X1R5G5B5, 8 for B8, 32 for the other formats. The two float formats store one big-endian word per component (16-bit halves for W16Z16Y16X16, 32-bit floats for W32Z32Y32X32) in the order X, Y, Z, W. The X formats (X1R5G5B5, X8R8G8B8, X8B8G8R8) write their unused bits as 0 (Z variants) or 1 (O variants). G8B8: unknown (see "Open questions"). Coded in `src/surface.c`; `tests/memory.c` pins the 11 formats that have clears; the two float formats have no target until they have clears. | The byte swaps and channel order that RPCS3 applies to each surface format when it moves one to or from guest memory (`rpcs3/Emu/RSX/GL/GLRenderTargets.cpp`, `GLTexture.cpp`), and its comment "Prefix o = 1, z = 0". No PS3 test recorded. |
@@ -271,6 +277,9 @@ test pinned to the current default, so a later hardware result changes one place
   - whether 24-bit float depth rounds or truncates. A fragment program that exports z = 0.1 tells them apart: the
     stored value is 0x7B9999 if truncated, 0x7B999A if rounded;
   - tiled memory at pitches other than 8192, in local memory, and with compression;
+  - swizzled render targets when the surface clip is smaller than the `2^lw` x `2^lh` size in `SURFACE_FORMAT`:
+    whether the hardware lays out pixels using the `2^lw` x `2^lh` size (this renderer's default) or the clip size
+    (what RPCS3 takes as the size); Mesa's nv30 driver sets both to the same power of two, so no source settles it;
   - swizzled render targets with texels wider than 4 bytes;
   - what bits 14 and 29 of a vertex instruction's D0 word do to the condition codes. Their meanings come only from
     envytools' field names and from how Mesa's nv30 driver sets them;

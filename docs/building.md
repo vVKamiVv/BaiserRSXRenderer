@@ -67,6 +67,9 @@ Key terms used in the tests:
 - A **display buffer** is a buffer in **guest memory** (the emulated PS3's main RAM or RSX local video memory)
   registered for presentation. A **flip** switches the active display buffer to become the visible frame.
 - **Pitch** is the stride in bytes between consecutive rows of pixels in memory.
+- A **linear** surface stores pixels row by row, separated by its pitch. A **swizzled** surface ignores pitch and
+  packs its pixels into one contiguous block in 2D **Morton order** (interleaving the bits of each pixel's `(x, y)`
+  coordinates to place nearby 2D pixels near each other in memory).
 - A **render target** is the GPU texture the renderer keeps for a surface the RSX draws into. The surface's bytes
   in guest memory are the target's **guest memory**. **Write-back** copies what the GPU drew into a target back into
   that memory.
@@ -140,7 +143,21 @@ The standalone test suite runs twelve CTest cases (each `scene_*` test writes it
     reach guest memory;
   - an `A8R8G8B8` surface at a depth target's offset first writes the depth target back;
   - a write into a depth target's memory, by the game (found by hashing) or by a walker CPU copy, reaches the target:
-    a later stencil-only clear writes the new depth bits back.
+    a later stencil-only clear writes the new depth bits back;
+  - clears of swizzled `A8R8G8B8`, `R5G6B5` and `B8` surfaces (`16x4`, `4x16` and `8x8` in local memory, plus `1x8`,
+    `8x1` and `1x1` in local memory and `128x32` in main memory for `A8R8G8B8`), with two clears per row where wide
+    enough so loaded pixels between them go back unchanged, and bytes past the surface's end stay untouched;
+  - clears of swizzled `Z16` and `Z24S8` depth surfaces, including a `Z24S8` stencil-only clear that sends loaded
+    depth bits back;
+  - a walker CPU write into a swizzled target over a contiguous pixel run that is not a rectangle on the surface: only
+    those pixels take the written bytes, while an earlier clear goes back everywhere else and a later clear overwrites
+    its own area;
+  - one memory range used in turn as swizzled `32x4`, swizzled `32x8`, swizzled `32x4` again, linear `32x4` (at a
+    128-byte pitch, matching the packed row size) and swizzled `32x4` again, each clear landing in its own layout;
+  - a flip over a swizzled `A8R8G8B8` target: the renderer writes the target back and reads guest memory row by row
+    rather than showing the target straight from the GPU;
+  - a game write to a pixel in a swizzled target, followed by two clears of that row bracketing the written pixel,
+    found both by row hashing and with a page-write watch.
 - **`capture_bad_record`**: a crafted capture whose `BRR_REC_MEMORY` byte count (`0xFFFFFFFD`) wraps to 0 when rounded
   up in 32 bits; `brr_replay` must reject it with `"is cut short"`.
 
@@ -325,19 +342,21 @@ starts.
   from the last look. The result is the same, but each check costs a read of the whole target, and a capture records
   all of that memory at each check (see "Recording and inspecting capture files").
 
-## Current status (step 1 and the first two parts of step 2)
+## Current status (step 1 and the first three parts of step 2)
 
-Step 1 ("Skeleton" in [docs/plan.md](plan.md)) and the first two parts of step 2 ("Render targets and memory":
-colour targets, then depth and stencil targets) implement the following.
+Step 1 ("Skeleton" in [docs/plan.md](plan.md)) and the first three parts of step 2 ("Render targets and memory":
+colour targets, depth and stencil targets, then swizzled render targets) implement the following.
 
 - Colour clears (`CLEAR_SURFACE` with all four RGBA channels enabled), clipped to the intersection of the scissor
-  rectangle and the surface clip.
+  rectangle and the surface clip (and, for a swizzled surface, its size).
 - Depth and stencil clears (bit 0 and bit 1 of `CLEAR_SURFACE`'s argument, together or alone) into the zeta
   surface, over the same area as colour clears (see "Depth formats").
 - Up to four colour targets per clear (multiple render targets, MRT).
-- Antialiased surfaces held at sample resolution, with pixel-space scissor coordinates scaled to sample resolution.
-- Up to 64 render targets in all, colour and depth, each up to `8192x8192`, each held in an SDL3 texture format
-  chosen for its RSX format (see "Colour formats" and "Depth formats"). Only a clear creates a target.
+- Antialiased linear surfaces held at sample resolution, with pixel-space scissor coordinates scaled to sample
+  resolution.
+- Up to 64 render targets in all, colour and depth, linear or swizzled, each up to `8192x8192`, each held in an SDL3
+  texture format chosen for its RSX format (see "Colour formats", "Depth formats" and "Swizzled surfaces"). Only a
+  clear creates a target.
 - Flips and present for up to 8 display buffers, each up to `4096x4096` (see "Display buffers").
 
 ### Render targets and guest memory
@@ -364,14 +383,16 @@ depth targets alike, except where a rule says otherwise.
 - **SPU writes.** The `guest_wrote_ea` hook only records SPU writes in a capture. The next check of a target over
   that memory finds them; `ps3recomp`'s page-write watch sees SPU DMA writes too, so with the watch on that check
   is not skipped.
-- **Other surfaces over a target.** When a clear names a surface at a target's offset with another format or pitch,
-  or a surface that overlaps another target's memory, the renderer writes those targets back and drops them. The
-  new surface is then loaded from guest memory, so it sees what the GPU drew into the old targets.
-- **Growing.** When a clear names a wider or taller surface at a target's offset with the same format and pitch,
-  the target grows. It keeps what the GPU drew, and the new part is loaded from guest memory. A depth target can't
-  grow that way, because SDL3 on Direct3D 12 can't copy part of one depth texture into another. Instead, the
-  renderer writes it back, drops it, and makes a new one from guest memory, at the larger width and the larger
-  height of the old and new sizes.
+- **Other surfaces over a target.** When a clear names a surface at a target's offset with another format, pitch or
+  layout (linear versus swizzled), or a swizzled surface of another size, or a surface that overlaps another target's
+  memory, the renderer writes those targets back and drops them. The new surface is then loaded from guest memory, so
+  it sees what the GPU drew into the old targets.
+- **Growing.** When a clear names a wider or taller linear surface at a target's offset with the same format and
+  pitch, the target grows. It keeps what the GPU drew, and the new part is loaded from guest memory. A linear depth
+  target can't grow that way, because SDL3 on Direct3D 12 can't copy part of one depth texture into another. Instead,
+  the renderer writes it back, drops it, and makes a new one from guest memory, at the larger width and the larger
+  height of the old and new sizes. A swizzled target never grows: its Morton layout depends on its width and height,
+  so a clear at another size writes the old target back and drops it, as above.
 - **GPU memory.** SDL3 frees a released texture or transfer buffer only when the command buffer that uses it
   finishes. The renderer releases them often: each load from guest memory creates a transfer buffer (and, for a
   depth target, two textures) and releases them at once, write-back releases the textures it packs depth into, and
@@ -389,10 +410,11 @@ Known limits:
 
 ### Display buffers
 
-A flip shows a display buffer straight from a render target only when the target has the display buffer's location,
-offset and pitch, covers its width and height, and is `A8R8G8B8`, `X8R8G8B8_Z8R8G8B8` or `X8R8G8B8_O8R8G8B8`.
-Otherwise the renderer writes back the targets over the display buffer's memory and reads the frame from guest
-memory as big-endian A8R8G8B8. Either way, the frame's alpha is ignored.
+A flip shows a display buffer straight from a render target only when the target is linear, has the display buffer's
+location, offset and pitch, covers its width and height, and is `A8R8G8B8`, `X8R8G8B8_Z8R8G8B8` or
+`X8R8G8B8_O8R8G8B8`. Otherwise the renderer writes back the targets over the display buffer's memory and reads the
+frame from guest memory as big-endian A8R8G8B8. A display buffer has only a linear pitch and no swizzle mode, so a
+flip over a swizzled target shows guest memory row by row as it lies. Either way, the frame's alpha is ignored.
 
 ### Colour formats
 
@@ -426,10 +448,11 @@ clear creates a target, no target of the two float formats exists yet.
 ### Depth formats
 
 Four registers set the zeta surface: `DMA_ZETA` (`0x0198`) gives its location, `SURFACE_ZETA_OFFSET` (`0x0214`) its
-offset, `SURFACE_PITCH_Z` (`0x022C`) its pitch, and the depth field of `SURFACE_FORMAT` (`0x0208`, bits 5-7) its
-format. When bit 12 of `CONTROL0` (`0x03B0`) is set, the depth is a float. A depth target is sized like a colour
-target: it reaches the right and bottom edges of the surface clip. When the depth field is neither 1 nor 2, there
-is no depth surface, and the depth and stencil part of a clear does nothing.
+offset, `SURFACE_PITCH_Z` (`0x022C`) its linear pitch (ignored for a swizzled surface), and the depth field of
+`SURFACE_FORMAT` (`0x0208`, bits 5-7) its format. When bit 12 of `CONTROL0` (`0x03B0`) is set, the depth is a float.
+A depth target is sized like a colour target: a linear one reaches the right and bottom edges of the surface clip,
+while a swizzled one uses the `2^lw` x `2^lh` size from `SURFACE_FORMAT` (see "Swizzled surfaces"). When the depth
+field is neither 1 nor 2, there is no depth surface, and the depth and stencil part of a clear does nothing.
 
 | RSX depth format | Depth field | Float depth | Guest word (big-endian) | SDL3 texture format |
 |---|---|---|---|---|
@@ -497,11 +520,63 @@ Known limits of depth targets:
 - How a depth value that falls between two guest values is rounded matters only once draws write depth (step 3).
   See the open question on 24-bit float depth in [docs/plan.md](plan.md).
 
+### Swizzled surfaces
+
+Unlike a linear surface stored row by row with a pitch between rows, a **swizzled** surface packs its pixels into one
+contiguous block in 2D **Morton order** (Z-order) so nearby 2D pixels sit close together in memory.
+
+In RSX registers, a swizzled surface is `SURFACE_FORMAT` (`0x0208`) type 2 (bits 8-11). Its width and height are
+`2^lw` and `2^lh`, where `lw` is bits 16-23 and `lh` is bits 24-31 of `SURFACE_FORMAT`. Clears clip to the
+intersection of the scissor rectangle, the surface clip and that `2^lw` x `2^lh` size. The renderer ignores surface
+pitches, so guest memory holds one packed block of `width * height * bytes per pixel` bytes. Each pixel's index in the
+block interleaves the bits of its `(x, y)` coordinates from the lowest bit up (an `x` bit, then a `y` bit) while both
+axes have bits left, then appends the longer axis's remaining bits in order (`brr_swizzle_masks`, `brr_deposit` and
+`brr_extract` in `src/surface.c`). Because `SURFACE_FORMAT` has one layout type field for both colour and depth, the
+depth (zeta) surface is swizzled whenever the colour surface is, at the same `2^lw` x `2^lh` size with its own pixel
+size (2 bytes for `Z16`, 4 bytes for `Z24S8`).
+
+Each swizzled target keeps a host copy of its guest memory with rows in linear order, so row hashing and drawn-span
+tracking work just as for linear targets:
+
+- **Loads and checks.** Loading a new swizzled target, or checking it for external writes (when the page-write watch
+  is off or reports writes; while the watch reports the pages clean, no memory is read), reads the swizzled block from
+  guest memory and deswizzles all rows into the host copy.
+- **Write-back.** Write-back reads the swizzled block without recording a capture entry, deswizzles the rows covering
+  the vertical span of drawn rows into the host copy (so row hashes can be checked and updated), writes each drawn
+  row's drawn pixel span into the copy, and scatters only those drawn pixels back to their Morton-order positions in
+  guest memory.
+- **Walker CPU writes.** For a walker CPU write into a swizzled target, each contiguous byte range overlapping the
+  target splits into aligned runs of `2^k` pixels (starting at a pixel index divisible by `2^k`, at most two runs of
+  each size per contiguous range). Varying only the low `k` index bits covers a full rectangle of `(x, y)` pixels in
+  Morton order, so each run uploads as a rectangle on the surface. The renderer reads and deswizzles the swizzled
+  block once per write, at the first rectangle that lands in the target. A capture therefore records the block once,
+  and a strided write whose bounding span overlaps the target but whose individual row runs all miss it reads nothing.
+- **Aliasing and flips.** Because the Morton layout depends on the width and height, a swizzled target never grows: a
+  clear at the same offset with another swizzled size, or switching between linear and swizzled, writes the old target
+  back and drops it. A flip of a display buffer over a swizzled target writes the target back and reads guest memory
+  row by row (see "Display buffers").
+
+Known limits of swizzled surfaces:
+
+- Antialiased swizzled surfaces and swizzled surfaces larger than `8192x8192` (`lw` or `lh` above 13) are not
+  implemented; clears of them are skipped whole, depth and stencil included.
+- Swizzled surfaces of formats wider than 4 bytes (`F_W16Z16Y16X16` and `F_W32Z32Y32X32`, which also have no clears
+  yet) are not implemented, because the 4-byte swizzle unit for wide texels (see "Hardware facts" in
+  [docs/plan.md](plan.md)) is not coded yet.
+- The `2^lw` x `2^lh` size from `SURFACE_FORMAT` sets the Morton layout and bounds the surface. No source settles what
+  the RSX does when the surface clip is smaller than that size, which changes where pixels land in guest memory: RPCS3
+  takes the clip as the size, while Mesa's nv30 driver sets both to the same power of two (see "Open questions" in
+  [docs/plan.md](plan.md)).
+- The renderer uses render-target offsets as written to the RSX registers, without rounding. Mesa's nv30 driver
+  (`src/gallium/drivers/nouveau/nv30/nv30_state_validate.c`) notes that the hardware rounds render-target offsets down
+  to 64 bytes, and the driver clears the low 6 bits of the colour and depth offsets for linear and swizzled targets.
+
 ### Not implemented yet
 
 - `G8B8` surfaces.
-- Clears of the two float formats (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`).
-- Swizzled render targets (surfaces stored in the RSX's swizzled layout rather than row by row), colour or depth.
+- Clears of the two wide float formats (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`).
+- Antialiased swizzled surfaces, swizzled surfaces larger than `8192x8192`, and swizzled surfaces of formats wider
+  than 4 bytes (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`).
 - Depth targets on a GPU backend that accepts neither DXIL nor SPIR-V shaders, such as Metal (see "Depth formats").
 - Clears of only some colour channels.
 - Draws, textures, shaders and occlusion queries.
@@ -510,14 +585,15 @@ Known limits of depth targets:
 - NV0039 (a memory-to-memory copy) on the GPU. `ps3recomp`'s walker copies nothing for NV0039; it logs only the
   first methods it sees.
 
-The renderer prints a one-time warning on `stderr` the first time it skips each of these clears:
+The renderer prints a one-time warning on `stderr` the first time it skips each of these:
 
-- a clear of only some colour channels;
-- a colour clear of `G8B8` or of one of the two float formats (one warning for both);
-- a clear of a swizzled surface.
-
-In the first two cases, the depth and stencil part of the clear still runs. A clear of a swizzled surface is skipped
-whole, depth and stencil included.
+- a clear of only some colour channels (the depth and stencil part of the clear still runs);
+- a colour clear of `G8B8` or of one of the two wide float formats (one warning for both; the depth and stencil part of
+  the clear still runs);
+- a clear of an antialiased swizzled surface or a swizzled surface larger than `8192x8192` (one warning for both; the
+  whole clear is skipped, depth and stencil included);
+- a swizzled surface of a format wider than 4 bytes (`F_W16Z16Y16X16` or `F_W32Z32Y32X32`; not reached by clears yet,
+  since those formats have no clears yet).
 
 In `ps3recomp`'s host harness (`ps3recomp_host`), only the default clear scene passes. Its draw modes (`--draw`,
 `--tex`, `--tex-io`, `--depth`, `--quads`) fail as expected because drawing is not implemented yet. Its other
