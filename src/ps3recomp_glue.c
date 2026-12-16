@@ -21,6 +21,8 @@ extern uint32_t cellGcmResolveIO(uint32_t offset); /* 0 when the 1 MB IO page is
 /* The RSX's framebuffer memory is the first 252 MB of its 256 MB: the last 4 MB hold its own state (instance memory,
  * hash table, FIFO context, DMA and graphics objects), which no surface or texture can use. */
 #define RSX_LOCAL_USABLE 0x0FC00000u
+/* The RSX reaches at most 512 MB of main memory through its IO map. */
+#define RSX_IO_MAX 0x20000000u
 
 static brr* s_brr;
 
@@ -28,19 +30,23 @@ static const uint8_t* guest(void* user, uint32_t location, uint32_t offset, uint
 {
     (void)user;
     if (!vm_base || !size) return NULL;
-    uint32_t ea;
+    uint64_t ea;
     if (location == RSX_RAW_LOCATION_LOCAL) {
-        if ((uint64_t)offset + size > RSX_LOCAL_USABLE) return NULL;
-        ea = cellGcmResolveLocated(1, offset);
-    } else {
+        const uint32_t base = cellGcmResolveLocated(1, 0); /* 0 until ps3recomp has set up local memory */
+        if (!base || (uint64_t)offset + size > RSX_LOCAL_USABLE) return NULL;
+        ea = (uint64_t)base + offset;
+    } else if (location == RSX_RAW_LOCATION_MAIN) {
+        if ((uint64_t)offset + size > RSX_IO_MAX) return NULL;
         ea = cellGcmResolveIO(offset);
         if (!ea) return NULL;
         /* The IO map goes by 1 MB pages, and two pages next to each other in IO need not be next to each other in
          * guest memory: the whole range has to map in one piece. */
         for (uint64_t p = ((uint64_t)offset & ~0xFFFFFull) + 0x100000u; p < (uint64_t)offset + size; p += 0x100000u)
-            if (cellGcmResolveIO((uint32_t)p) != ea + (uint32_t)(p - offset)) return NULL;
+            if ((uint64_t)cellGcmResolveIO((uint32_t)p) != ea + (p - offset)) return NULL;
+    } else {
+        return NULL;
     }
-    const uint64_t end = (uint64_t)ea + size;
+    const uint64_t end = ea + size;
     if (end > 0x100000000ull || (ppu_vm_size && end > ppu_vm_size)) return NULL;
     return vm_base + ea;
 }
@@ -64,6 +70,9 @@ int brr_backend_init(uint32_t w, uint32_t h, const char* title)
     return 0;
 }
 
+/* Only once no guest thread can call a hook: one that was already running when the table was removed would use the
+ * renderer after it was destroyed (rsx_raw_hooks_set). The project template never shuts the backend down; the host
+ * harness does, after its guest-less scenes. */
 void brr_backend_shutdown(void)
 {
     rsx_raw_hooks_set(NULL);
