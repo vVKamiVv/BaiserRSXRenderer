@@ -25,7 +25,8 @@
 #define BRR_MAX_DISPLAY_DIM 4096u
 /* Surfaces are at most 4096x4096 on the RSX, and an antialiased one is held at up to twice that per axis. */
 #define BRR_MAX_TARGET_DIM 8192u
-/* Local targets this small, colour or depth, are written back at every label too (docs/plan.md, "Correct by default"). */
+/* Local targets this small, colour or depth, are written back at each label too (docs/plan.md, "Correct by
+ * default"). */
 #define BRR_SMALL_TARGET 4096u
 #define BRR_MAX_PAINT 8 /* one per host texture format surface.h uses */
 

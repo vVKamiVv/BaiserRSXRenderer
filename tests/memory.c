@@ -662,13 +662,14 @@ static void depth_round_trip(int fp, uint32_t bits)
     free(expect);
 }
 
-/* Every 16-bit depth value through the GPU and back: a clear at both ends of each row makes the row's drawn span the
- * whole row, so the loaded values between the clears go back too and must come back unchanged. */
+/* Every 16-bit depth value through the GPU and back: 256 rows of 256 values between a cleared first and last column.
+ * The clears make each row's drawn span the whole row, so the loaded values between them go back too and must come
+ * back unchanged. */
 static void depth16_round_trip(int fp)
 {
-    const uint32_t w = 256, h = 256, pitch = w * 2, off = 0;
+    const uint32_t w = 258, h = 256, pitch = w * 2, off = 0;
     uint8_t* m = g_mem[MAIN] + off;
-    for (uint32_t i = 0; i < w * h; i++) put_be(m + i * 2, i, 2);
+    for (uint32_t i = 0; i < w * h; i++) put_be(m + i * 2, (i / w) * 256 + i % w - 1, 2);
     brr* r = make(0);
     zeta(r, 1, fp, MAIN, off, pitch, w, h);
     scissor(r, 0, 0, 1, h);
@@ -678,7 +679,8 @@ static void depth16_round_trip(int fp)
     label(r);
     uint32_t bad = 0;
     for (uint32_t i = 0; i < w * h; i++) {
-        const uint32_t x = i % w, got = get_be(m + i * 2, 2), want = x == 0 || x == w - 1 ? 0x1234u : i;
+        const uint32_t x = i % w, got = get_be(m + i * 2, 2);
+        const uint32_t want = x == 0 || x == w - 1 ? 0x1234u : ((i / w) * 256 + x - 1) & 0xFFFFu;
         if (got != want && bad++ < 4)
             CHECK(0, "16-bit round trip %s: word %u is %04X, expected %04X", fp ? "float" : "unorm", i, got, want);
     }
