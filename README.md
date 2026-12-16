@@ -5,10 +5,11 @@ A GPU renderer for PS3 static recompilations built on
 RSX) to draw, on Direct3D 12, Vulkan or Metal through SDL3's GPU API. It is the PS3 sibling of
 [BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer), which does the same for PSP recomps.
 
-> **Early stage: it cannot draw a game yet.** Step 1 of [docs/plan.md](docs/plan.md) and the first part of step 2
-> are done. The renderer fills render targets with a colour (a clear), keeps them in step with the PS3's memory, and
-> shows finished frames on screen. Drawing shapes, textures and the game's shaders are later steps of the plan.
-> The plan also lists the gaps in ps3recomp's renderers that this renderer is meant to close.
+> **Early stage: it cannot draw a game yet.** Step 1 of [docs/plan.md](docs/plan.md) and the first two parts of
+> step 2 are done. The renderer fills render targets with one colour, depth or stencil value (a clear), keeps them in
+> step with the PS3's memory, and shows finished frames on screen. Drawing shapes, textures and the game's shaders
+> are later steps of the plan. The plan also lists the gaps in ps3recomp's renderers that this renderer is meant to
+> close.
 
 **No game data is in this repository.** The renderer only draws the commands a recompiled game sends it at run time.
 Its tests use no game files.
@@ -28,16 +29,24 @@ It is meant to handle the rest:
 - occlusion queries;
 - presenting the frame.
 
-So far it handles colour clears, presenting the frame, and the first part of keeping render targets (the images
-the RSX draws into) in step with the PS3's memory:
-- each colour render target is kept in its own colour format;
+So far it handles clears, presenting the frame, and keeping render targets (the images the RSX draws into) in step
+with the PS3's memory:
+- colour targets, and depth and stencil targets: the images in which the RSX keeps how far away each pixel is
+  (depth) and a per-pixel mask that limits where it draws (stencil);
+- each target is held in a GPU format chosen for its PS3 format, and a depth or stencil clear writes the game's
+  clear value into the PS3's memory bit for bit, as a PS3 does;
 - the renderer loads a new target from the PS3's memory, and loads again any rows that something else wrote there;
 - it writes what the GPU drew back into that memory before ps3recomp copies from it, and at the points where the
   game waits for the GPU (for targets in main memory and small ones in video memory).
 
-Depth and stencil targets, swizzled targets and the RSX's 2D engines (which copy and scale images) on the GPU are
-not done yet. The rest comes in later steps.
-[docs/building.md](docs/building.md#render-targets-and-guest-memory) explains the details.
+SDL3's own copies don't work for depth and stencil, so the renderer moves them between the GPU and the PS3's memory
+with its own shaders (small programs that run on the GPU). These shaders come compiled for Direct3D 12 and Vulkan
+only. On Metal, the renderer prints a message and skips depth and stencil clears.
+
+Still missing from step 2: swizzled targets (stored in the RSX's swizzled pixel order rather than row by row), the
+`G8B8` colour format, clears of the two float colour formats, and doing the work of the RSX's 2D engines (which
+copy and scale images) and of NV0039 (a memory-to-memory copy) on the GPU. Draws come in step 3, and the rest in
+later steps. [docs/building.md](docs/building.md#render-targets-and-guest-memory) explains the details.
 
 This repository holds two patches for ps3recomp, in [patches/](patches/README.md):
 - the first adds a hook table (`rsx_raw_hooks`) that passes the renderer those methods;
@@ -53,7 +62,8 @@ PS3 toolkit builds on ps3recomp.
 ## Building
 
 You need CMake 3.20 or newer, a C compiler, Git and an internet connection. On the first build, CMake downloads SDL3,
-and stb for the tests. From the repository folder, run:
+and stb for the tests. You don't need a shader compiler: the renderer's shaders are in the repository, already
+compiled. From the repository folder, run:
 
 ```sh
 cmake -S . -B build
@@ -65,7 +75,8 @@ The last command runs the tests. The build is tested on Windows only: with Visua
 Vulkan, and with `clang-cl` and Ninja. Metal, Linux and macOS are not tested yet.
 
 [docs/building.md](docs/building.md) covers the rest: how to pick Direct3D 12 or Vulkan, how to build with a patched
-ps3recomp, what each test checks, and how to record and replay captures.
+ps3recomp, what each test checks, how to record and replay captures, and how to rebuild the renderer's shaders after
+changing them.
 
 ## Testing
 
@@ -75,8 +86,9 @@ The renderer is tested without any game:
   later write into it, and bad sizes the renderer must refuse. The reference image for each scene is worked out from
   the scene's own numbers, not drawn by the renderer.
 - **Memory test.** [tests/memory.c](tests/memory.c) keeps a stand-in for the PS3's memory inside the test program.
-  It checks that render targets load from that memory, take what something else writes there, and are written back
-  to it in each format's own byte layout.
+  It checks that colour and depth targets load from that memory, take what something else writes there, and are
+  written back to it in each format's own byte layout. Every 16-bit depth value, 65536 different 24-bit depth values
+  and every stencil value go through the GPU and come back unchanged.
 - **Captures and `brr_replay`.** A capture file records everything the renderer receives. `brr_replay` draws a
   capture again and compares the frame with a reference image.
 - **ps3recomp's test harness.** With the patches applied, ps3recomp's own default clear scene runs through
