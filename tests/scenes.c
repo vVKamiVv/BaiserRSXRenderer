@@ -183,9 +183,11 @@ static void scene_aa_scissor(scene* s)
 /* A display buffer the GPU never drew: the frame comes from guest memory, A8R8G8B8 big-endian. */
 static void scene_cpu_display(scene* s)
 {
-    const uint32_t w = 64, h = 32, pitch = 256, offset = 0x00800000u;
-    uint8_t* bytes = (uint8_t*)calloc(pitch, h);
+    /* The pitch is wider than a row, and the padding is white: a reader that ignores the pitch shows it. */
+    const uint32_t w = 64, h = 32, pitch = 320, offset = 0x00800000u;
+    uint8_t* bytes = (uint8_t*)malloc((size_t)pitch * h);
     if (!bytes) return;
+    memset(bytes, 0xFF, (size_t)pitch * h);
     for (uint32_t y = 0; y < h; y++)
         for (uint32_t x = 0; x < w; x++) {
             uint8_t* p = bytes + y * pitch + x * 4;

@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index f0a6fcb..800b0aa 100644
+index f0a6fcb..137312a 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -82,6 +82,10 @@ endif()
@@ -13,11 +13,16 @@ index f0a6fcb..800b0aa 100644
  list(FILTER HLE_SOURCES EXCLUDE REGEX "rsx_vulkan_backend\\.c$")
  if(PS3RECOMP_RSX_VULKAN)
      # Windows: a Win32 window and vulkan-1.dll loaded at run time. The D3D12
-@@ -229,6 +233,19 @@ if(APPLE)
+@@ -229,6 +233,24 @@ if(APPLE)
      message(STATUS "  Metal:        RSX backend enabled (rsx_metal_backend.m)")
  endif()
  
 +if(PS3RECOMP_RSX_BAISER)
++    # Off Windows the runtime links SDL2, and SDL2 and SDL3 export the same C names: the renderer comes to Linux and
++    # macOS together with the move from SDL2 to SDL3.
++    if(NOT WIN32)
++        message(FATAL_ERROR "PS3RECOMP_RSX_BAISER is Windows-only until the runtime moves from SDL2 to SDL3")
++    endif()
 +    if(NOT TARGET baiser_rsx)
 +        if(NOT PS3RECOMP_BAISER_DIR)
 +            message(FATAL_ERROR "PS3RECOMP_RSX_BAISER needs -DPS3RECOMP_BAISER_DIR=<BaiserRSXRenderer checkout>")
@@ -33,7 +38,7 @@ index f0a6fcb..800b0aa 100644
  if(PS3RECOMP_RSX_VULKAN)
      target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
      # PUBLIC: ps3recomp_host selects its backend on this definition.
-@@ -746,7 +763,7 @@ endif()
+@@ -746,7 +768,7 @@ endif()
  # run. Builds on any POSIX host: it picks Metal on Apple and the null backend's
  # headless software path everywhere else, so Linux -- which has no real backend
  # yet -- can still run the whole guest command stream end to end in CI.

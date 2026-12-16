@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Guest memory rebuilt from the capture's BRR_REC_MEMORY records, newest block first. */
+/* Guest memory rebuilt from the capture's BRR_REC_MEMORY records, oldest block first: lookups go newest first. */
 typedef struct block {
     uint32_t location, offset, size;
     uint8_t* data;
@@ -35,7 +35,11 @@ static int mem_put(memstore* m, uint32_t location, uint32_t offset, const uint8_
     for (size_t i = 0; i < m->n; i++) {
         block* b = &m->b[i];
         if (b->location == location && b->offset == offset && b->size == size) {
-            memcpy(b->data, bytes, size);
+            /* The same block again: new bytes, and it becomes the newest, ahead of any overlapping block since. */
+            block same = *b;
+            memcpy(same.data, bytes, size);
+            memmove(b, b + 1, (m->n - i - 1) * sizeof *b);
+            m->b[m->n - 1] = same;
             return 0;
         }
     }
@@ -190,6 +194,10 @@ static uint64_t compare(const uint8_t* a, const uint8_t* b, uint32_t w, uint32_t
 static void diff_path(char* buf, size_t n, const char* base)
 {
     const char* dot = strrchr(base, '.');
+    const char* slash = strrchr(base, '/');
+    const char* bslash = strrchr(base, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+    if (dot && slash && dot < slash) dot = NULL; /* a dot in a folder name, not an extension */
     const size_t stem = dot ? (size_t)(dot - base) : strlen(base);
     snprintf(buf, n, "%.*s.diff.png", (int)stem, base);
 }
@@ -201,7 +209,7 @@ int main(int argc, char** argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--golden") && i + 1 < argc) golden = argv[++i];
-        else if (!strcmp(argv[i], "--tolerance") && i + 1 < argc) tol = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--tolerance") && i + 1 < argc && atoi(argv[i + 1]) >= 0) tol = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--update")) update = 1;
         else if (!strcmp(argv[i], "--window")) window = 1;
         else if (argv[i][0] != '-' && !capture) capture = argv[i];

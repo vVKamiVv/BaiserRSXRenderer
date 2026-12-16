@@ -51,6 +51,7 @@ struct brr {
     int sdl_video; /* SDL_INIT_VIDEO taken, to give back */
     SDL_GPUDevice* dev;
     SDL_Window* win;
+    int win_claimed;
     SDL_GPUCommandBuffer* cmd; /* open command buffer, or NULL */
     SDL_GPUTexture* paint;     /* 1x1 colour, cleared and blitted for clears smaller than the target */
 
@@ -400,7 +401,12 @@ static void take_flips(brr* r)
     r->nflips_queued = 0;
     SDL_SetAtomicInt(&r->flips_pending, 0);
     SDL_UnlockMutex(r->lock);
-    for (uint32_t i = 0; i < n; i++) take_flip(r, q[i]);
+    /* A flip is recorded where it is taken, not where it was queued: then it sits between the same methods in the
+     * capture as it did here, after the guest memory it read, and replay takes it at the same point. */
+    for (uint32_t i = 0; i < n; i++) {
+        take_flip(r, q[i]);
+        record(r, BRR_REC_FLIP, &q[i], 1, NULL, 0);
+    }
 }
 
 /* ---- hooks --------------------------------------------------------------------------------------------------- */
@@ -427,7 +433,6 @@ static void hook_flip(void* user, uint32_t buffer_id)
     }
     r->flip_queue[r->nflips_queued++] = buffer_id;
     SDL_SetAtomicInt(&r->flips_pending, 1);
-    if (r->cap) brr_capture_write(r->cap, BRR_REC_FLIP, &buffer_id, 1, NULL, 0);
     SDL_UnlockMutex(r->lock);
 }
 
@@ -535,7 +540,8 @@ brr* brr_create(const brr_desc* desc)
     if (!desc->headless) {
         r->win = SDL_CreateWindow(desc->title ? desc->title : "BaiserRSXRenderer", (int)desc->width,
                                   (int)desc->height, SDL_WINDOW_RESIZABLE);
-        if (!r->win || !SDL_ClaimWindowForGPUDevice(r->dev, r->win)) {
+        r->win_claimed = r->win && SDL_ClaimWindowForGPUDevice(r->dev, r->win);
+        if (!r->win_claimed) {
             fprintf(stderr, "[brr] window: %s\n", SDL_GetError());
             goto fail;
         }
@@ -579,7 +585,7 @@ void brr_destroy(brr* r)
         for (uint32_t i = 0; i < r->ntargets; i++) SDL_ReleaseGPUTexture(r->dev, r->targets[i].tex);
         if (r->front) SDL_ReleaseGPUTexture(r->dev, r->front);
         if (r->paint) SDL_ReleaseGPUTexture(r->dev, r->paint);
-        if (r->win) SDL_ReleaseWindowFromGPUDevice(r->dev, r->win);
+        if (r->win_claimed) SDL_ReleaseWindowFromGPUDevice(r->dev, r->win);
         SDL_DestroyGPUDevice(r->dev);
     }
     if (r->win) SDL_DestroyWindow(r->win);
@@ -624,6 +630,8 @@ void brr_present(brr* r)
             h = sw_h;
             w = (uint32_t)((uint64_t)sw_h * r->front_w / r->front_h);
         }
+        if (!w) w = 1;
+        if (!h) h = 1;
         SDL_GPUBlitInfo b;
         SDL_zero(b);
         b.source.texture = r->front;
@@ -656,7 +664,11 @@ int brr_read_frame(brr* r, uint32_t* w, uint32_t* h, uint8_t** rgba)
     ti.size = bytes;
     SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(r->dev, &ti);
     if (!tb) return -1;
-    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd(r));
+    SDL_GPUCopyPass* cp = cmd(r) ? SDL_BeginGPUCopyPass(cmd(r)) : NULL;
+    if (!cp) {
+        SDL_ReleaseGPUTransferBuffer(r->dev, tb);
+        return -1;
+    }
     SDL_GPUTextureRegion region;
     SDL_GPUTextureTransferInfo dst;
     SDL_zero(region);

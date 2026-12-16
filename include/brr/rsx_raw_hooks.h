@@ -46,6 +46,7 @@ extern "C" {
 #define RSX_RAW_SYNC_NOTIFY            3 /* NV4097 NOTIFY 0x0104; arg = its data word                   */
 #define RSX_RAW_SYNC_REPORT            4 /* NV4097 GET_REPORT 0x1800; arg = its data word               */
 #define RSX_RAW_SYNC_REFERENCE         5 /* NV406E SET_REFERENCE 0x0050 (published later); arg = value  */
+#define RSX_RAW_SYNC_USER_COMMAND      6 /* GCM user command 0xEB00/0xEB04, before the guest handler; arg = its data */
 
 /* RSX memory locations. */
 #define RSX_RAW_LOCATION_LOCAL 0
@@ -78,7 +79,9 @@ typedef struct rsx_raw_hooks {
     void (*idle)(void* user, uint32_t why);
 } rsx_raw_hooks;
 
-/* Set before the first FIFO drain. NULL removes the table. Returns 0, or -1 if `abi` does not match. */
+/* Sets the table, which may happen while the walker and guest threads run: hooks start at the next call that loads
+ * it. NULL removes the table, but a hook already running on another thread may still finish, so the table and its
+ * `user` must outlive the process or every thread that calls hooks. Returns 0, or -1 if `abi` does not match. */
 int rsx_raw_hooks_set(const rsx_raw_hooks* hooks);
 
 #ifdef __cplusplus

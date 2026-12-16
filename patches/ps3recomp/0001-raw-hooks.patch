@@ -1,5 +1,5 @@
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 4929d89..86b77a8 100644
+index 4929d89..735f9ee 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -9,6 +9,7 @@
@@ -10,34 +10,43 @@ index 4929d89..86b77a8 100644
  #include "rsx_draw_engine.h"
  #include "rsx_tiling.h"
  #include "gcm_report_clock.h"
-@@ -163,9 +164,13 @@ int cellGcm_take_flip_pending(void)
+@@ -163,9 +164,17 @@ int cellGcm_take_flip_pending(void)
  /* The flip now names this buffer. The shared draw engine presents on the
   * host's call and only learns a buffer from 0xE944 by itself, so it would
   * keep presenting display buffer 0 for a title that flips through 0xFEAD. */
-+/* BaiserRSXRenderer's hook table (rsx_raw_hooks.h). Set once, before the first drain, and read without a lock. */
++/* BaiserRSXRenderer's hook table (rsx_raw_hooks.h). Guest PPU and SPU threads call some hooks, and the table may be
++ * set while they run: it is stored with release order and each use loads it once with acquire order. */
 +static const rsx_raw_hooks* s_raw;
++static inline const rsx_raw_hooks* gcm_raw(void) { return __atomic_load_n(&s_raw, __ATOMIC_ACQUIRE); }
++#define GCM_RAW(fn, ...) \
++    do { const rsx_raw_hooks* h_ = gcm_raw(); if (h_ && h_->fn) h_->fn(h_->user, __VA_ARGS__); } while (0)
 +
  static void gcm_set_current_display_buffer(u32 bufferId)
  {
      s_current_display_buffer_id = bufferId;
-+    if (s_raw && s_raw->flip) s_raw->flip(s_raw->user, bufferId);
++    GCM_RAW(flip, bufferId);
      if (rsx_draw_engine_enabled())
          rsx_draw_engine_note_flip(bufferId);
  }
-@@ -196,6 +201,7 @@ static void gcm_fifo_flip_resets_state(rsx_state* state)
+@@ -196,6 +205,7 @@ static void gcm_fifo_flip_resets_state(rsx_state* state)
      rsx_process_method(state, m, v);
      if (rsx_live_draw_enabled())   rsx_live_draw_method(m, v);
      if (rsx_draw_engine_enabled()) rsx_draw_engine_method(m, v);
-+    if (s_raw && s_raw->method) s_raw->method(s_raw->user, m, v);
++    GCM_RAW(method, m, v);
  }
  
  /* Configuration */
-@@ -1267,23 +1273,31 @@ static inline u64 nv3089_origin(u32 p) { return (u64)p << 16; }
+@@ -1265,25 +1275,37 @@ static inline u64 nv3089_origin(u32 p) { return (u64)p << 16; }
+  * engine's surfaces. Around the guest-memory copy below: write the source
+  * rectangle back from any engine surface first, and push the written
   * rectangle into any engine surface after. 32-bit pixels only. */
- static void nv3089_engine_read(u32 in_pitch, u32 out_w, u32 out_h)
+-static void nv3089_engine_read(u32 in_pitch, u32 out_w, u32 out_h)
++static void nv3089_engine_read(u32 in_pitch, u32 out_w, u32 out_h, u32 bpp)
  {
 -    if (!rsx_draw_engine_enabled() || !out_w || !out_h) return;
-+    if ((!rsx_draw_engine_enabled() && !(s_raw && s_raw->guest_read)) || !out_w || !out_h) return;
++    const rsx_raw_hooks* raw = gcm_raw();
++    const int eng = rsx_draw_engine_enabled() && bpp == 4u;
++    if ((!eng && !(raw && raw->guest_read)) || !out_w || !out_h) return;
      const u32 u0 = s_nv3089.in_uv & 0xFFFF, v0 = s_nv3089.in_uv >> 16;   /* 12.4 */
      const u32 sx0 = (u32)(nv3089_origin(u0) >> 20), sy0 = (u32)(nv3089_origin(v0) >> 20);
      const u32 sx1 = (u32)((nv3089_origin(u0) + (u64)(out_w - 1) * s_nv3089.ds_dx) >> 20);
@@ -46,116 +55,204 @@ index 4929d89..86b77a8 100644
      const u32 loc = (s_nv3089.src_dma != 0xFEED0001u) ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
 -    rsx_draw_engine_guest_read(loc, s_nv3089.in_off + sy0 * in_pitch + sx0 * 4u, in_pitch,
 -                               sx1 - sx0 + 1u, sy1 - sy0 + 1u);
-+    if (rsx_draw_engine_enabled())
++    if (eng)
 +        rsx_draw_engine_guest_read(loc, s_nv3089.in_off + sy0 * in_pitch + sx0 * 4u, in_pitch,
 +                                   sx1 - sx0 + 1u, sy1 - sy0 + 1u);
-+    if (s_raw && s_raw->guest_read)
-+        s_raw->guest_read(s_raw->user, loc, s_nv3089.in_off + sy0 * in_pitch + sx0 * 4u, in_pitch,
-+                          (sx1 - sx0 + 1u) * 4u, sy1 - sy0 + 1u);
++    if (raw && raw->guest_read)
++        raw->guest_read(raw->user, loc, s_nv3089.in_off + sy0 * in_pitch + sx0 * bpp, in_pitch,
++                        (sx1 - sx0 + 1u) * bpp, sy1 - sy0 + 1u);
  }
  
- static void nv3089_engine_wrote(u32 dst_pitch, u32 x0, u32 y0, u32 x1, u32 y1)
+-static void nv3089_engine_wrote(u32 dst_pitch, u32 x0, u32 y0, u32 x1, u32 y1)
++static void nv3089_engine_wrote(u32 dst_pitch, u32 x0, u32 y0, u32 x1, u32 y1, u32 bpp)
  {
 -    if (!rsx_draw_engine_enabled() || x1 <= x0 || y1 <= y0) return;
-+    if ((!rsx_draw_engine_enabled() && !(s_raw && s_raw->guest_wrote)) || x1 <= x0 || y1 <= y0) return;
++    const rsx_raw_hooks* raw = gcm_raw();
++    const int eng = rsx_draw_engine_enabled() && bpp == 4u;
++    if ((!eng && !(raw && raw->guest_wrote)) || x1 <= x0 || y1 <= y0) return;
      const u32 loc = (s_gcm2d.dst_dma != 0xFEED0001u) ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
 -    rsx_draw_engine_guest_wrote(loc, s_gcm2d.dst_offset + y0 * dst_pitch + x0 * 4u, dst_pitch,
 -                                x1 - x0, y1 - y0);
-+    if (rsx_draw_engine_enabled())
++    if (eng)
 +        rsx_draw_engine_guest_wrote(loc, s_gcm2d.dst_offset + y0 * dst_pitch + x0 * 4u, dst_pitch,
 +                                    x1 - x0, y1 - y0);
-+    if (s_raw && s_raw->guest_wrote)
-+        s_raw->guest_wrote(s_raw->user, loc, s_gcm2d.dst_offset + y0 * dst_pitch + x0 * 4u, dst_pitch,
-+                           (x1 - x0) * 4u, y1 - y0);
++    if (raw && raw->guest_wrote)
++        raw->guest_wrote(raw->user, loc, s_gcm2d.dst_offset + y0 * dst_pitch + x0 * bpp, dst_pitch,
++                         (x1 - x0) * bpp, y1 - y0);
  }
  
  /* A guest-memory row copy with the same reservation bookkeeping a coherent
-@@ -1673,9 +1687,15 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1429,7 +1451,7 @@ static void nv3089_blit(void)
+         u32 src2 = cellGcmResolveLocated(sl, s_nv3089.in_off);
+         u32 dst2 = cellGcmResolveLocated(1, s_nv309e.offset);
+         u32 u0b = s_nv3089.in_uv & 0xFFFF, v0b = s_nv3089.in_uv >> 16;
+-        nv3089_engine_read(in_pitch, out_w, out_h);
++        nv3089_engine_read(in_pitch, out_w, out_h, 4u);
+         /* A source in tiled main memory is read a row at a time through the
+          * tiling, up to the last texel the row samples. */
+         const int stiled = gcm_rect_tiled(sl, s_nv3089.in_off, in_pitch, s_nv3089.in_sz >> 16);
+@@ -1461,6 +1483,8 @@ static void nv3089_blit(void)
+           if (cap && _n < cap) { _n++;
+             printf("[NV3089] swizzled %ux%u fmt=0x%X src=0x%08X -> NV309E dst=0x%08X%c",
+                    out_w, out_h, f, src2, dst2, 10); } }
++        /* The swizzled texture is one block of out_w * out_h texels in local memory. */
++        GCM_RAW(guest_wrote, RSX_RAW_LOCATION_LOCAL, s_nv309e.offset, out_w * 4u, out_w * 4u, out_h);
+         return;
+       } }
+     /* 0x3 is A8R8G8B8 in the scaled-image format enum. This title uses it for
+@@ -1510,7 +1534,7 @@ static void nv3089_blit(void)
+     u32 dbpp = (s_gcm2d.color_fmt == 4u /* R5G6B5 */) ? 2u
+              : (s_gcm2d.color_fmt == 1u /* Y8 */)     ? 1u : 4u;
+     u32 bpp = (sbpp == dbpp) ? sbpp : 4u;
+-    if (bpp == 4) nv3089_engine_read(in_pitch, out_w, out_h);
++    nv3089_engine_read(in_pitch, out_w, out_h, bpp);
+     /* NV3089_ROWCOPY (default 1): an unscaled blit copies a row at a time.
+      * The per-pixel loop pays a vm_read32 and a vm_write32 per pixel -- the
+      * bounds and null-store checks, the store hooks, a reservation lookup and
+@@ -1585,11 +1609,11 @@ static void nv3089_blit(void)
+             else               vm_write8(d, vm_read8(s));
+         }
+     }
+-    if (bpp == 4) {
++    {
+         const u32 x0 = out_x > cx0 ? out_x : cx0, y0 = out_y > cy0 ? out_y : cy0;
+         const u32 x1 = (out_x + out_w < cx1) ? out_x + out_w : cx1;
+         const u32 y1 = (out_y + out_h < cy1) ? out_y + out_h : cy1;
+-        nv3089_engine_wrote(dst_pitch, x0, y0, x1, y1);
++        nv3089_engine_wrote(dst_pitch, x0, y0, x1, y1, bpp);
+     }
+     { static int _n = 0; static int cap = -1;
+       if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
+@@ -1673,9 +1697,13 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
              if (gcm_rect_tiled(local, at, 4, 1)) {
                  const u8 word[4] = { (u8)(data >> 24), (u8)(data >> 16), (u8)(data >> 8), (u8)data };
                  rsx_tiled_write(&s_gcm_mem, RSX_LOCATION_MAIN, at, word, 4);
-+                if (s_raw && s_raw->guest_wrote)
-+                    s_raw->guest_wrote(s_raw->user, local ? RSX_RAW_LOCATION_LOCAL : RSX_RAW_LOCATION_MAIN, at,
++                GCM_RAW(guest_wrote, local ? RSX_RAW_LOCATION_LOCAL : RSX_RAW_LOCATION_MAIN, at,
 +                                       dst_pitch, 4u, 1u);
                  return;
              }
              vm_write32(base + py * dst_pitch + px * 4, data);
-+            if (s_raw && s_raw->guest_wrote)
-+                s_raw->guest_wrote(s_raw->user, local ? RSX_RAW_LOCATION_LOCAL : RSX_RAW_LOCATION_MAIN, at,
++            GCM_RAW(guest_wrote, local ? RSX_RAW_LOCATION_LOCAL : RSX_RAW_LOCATION_MAIN, at,
 +                                   dst_pitch, 4u, 1u);
              return;
          }
          return;
-@@ -1851,6 +1871,7 @@ static int gcm_spu_put_kick_on(void)
+@@ -1851,6 +1879,7 @@ static int gcm_spu_put_kick_on(void)
  
  void gcm_note_spu_put(u32 ea, u32 size)
  {
-+    if (s_raw && s_raw->guest_wrote_ea) s_raw->guest_wrote_ea(s_raw->user, ea, size);
++    GCM_RAW(guest_wrote_ea, ea, size);
      /* [ea, ea + size) covers the put word (unsigned: a transfer below it wraps). */
      if (size && GCM_CONTROL_GUEST_ADDR - ea < size && gcm_spu_put_kick_on()) {
          atomic_fetch_add_explicit(&s_spu_put_kicks, 1ull, memory_order_relaxed);
-@@ -2303,6 +2324,7 @@ void cellGcm_rsx_process_fifo(void)
+@@ -1934,6 +1963,7 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+                 s_fifo_flips_reached != s_fifo_flips_queued) { s_fifo_flips_reached++; continue; }
+             if ((w >> 29) != 0 || (w & 0x1FFCu) != 0x0050u) continue;
+             u32 dea = gcm_io2ea(io + 4); if (!dea) continue;
++            GCM_RAW(sync, RSX_RAW_SYNC_REFERENCE, vm_read32(dea));
+             gcm_ref_push_at(vm_read32(dea), io);
+             rescued++;
+         }
+@@ -1970,10 +2000,12 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+                 if (subch != 0) continue;
+                 if (m == 0x64u) s_sema_offset = v;
+                 else if (m == 0x6Cu) {
++                    GCM_RAW(sync, RSX_RAW_SYNC_SEMAPHORE_RELEASE, s_sema_offset);
+                     atomic_thread_fence(memory_order_release);
+                     vm_write32(GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu), v);
+                     labels++;
+                 } else if (m == 0x01A4u || m == 0x1D6Cu || m == 0x1D70u || m == 0x1D74u) {
++                    if (m == 0x1D70u || m == 0x1D74u) GCM_RAW(sync, RSX_RAW_SYNC_BACKEND_RELEASE, m);
+                     rsx_process_method(&s_resync_state, m, v);
+                     labels += (m == 0x1D70u || m == 0x1D74u);
+                 }
+@@ -2303,6 +2335,7 @@ void cellGcm_rsx_process_fifo(void)
      gcm_report_clock* rc = gcm_report_clock_get();
      if (rc->scale < 1.0) gcm_report_clock_drain_begin(rc, get_timestamp_ns());
      gcm_rsx_process_fifo_unlocked();
-+    if (s_raw && s_raw->idle) s_raw->idle(s_raw->user, 0);
++    GCM_RAW(idle, 0);
      if (rc->scale < 1.0) gcm_report_clock_drain_end(rc, get_timestamp_ns());
      ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
      if (ft_t0) {
-@@ -2346,7 +2368,7 @@ static int gcm_word_diag(void)
-     if (on < 0)
-         on = (getenv("GCM_SUBCH7") || getenv("GCM_OBJDBG") || getenv("GCM_SUBCH_GATE") || getenv("GCM_WORD_STATS") ||
-               getenv("GCM_VAL_WATCH") || getenv("GCM_METHOD_HIST") || getenv("RSX_LIVE_FEED_DBG") ||
--              rsx_live_draw_enabled() || rsx_draw_engine_enabled()) ? 1 : 0;
-+              rsx_live_draw_enabled() || rsx_draw_engine_enabled() || s_raw) ? 1 : 0;
-     return on;
- }
- 
-@@ -2356,6 +2378,12 @@ static int gcm_word_diag(void)
+@@ -2356,6 +2389,13 @@ static int gcm_word_diag(void)
  static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
  {
      extern u32 g_rsx_last_reference;
-+    if (s_raw && s_raw->sync) {
-+        if (m == 0x1D70u || m == 0x1D74u) s_raw->sync(s_raw->user, RSX_RAW_SYNC_BACKEND_RELEASE, m);
-+        else if (m == 0x104u)  s_raw->sync(s_raw->user, RSX_RAW_SYNC_NOTIFY, v);
-+        else if (m == 0x1800u) s_raw->sync(s_raw->user, RSX_RAW_SYNC_REPORT, v);
-+        else if (m == 0x50u)   s_raw->sync(s_raw->user, RSX_RAW_SYNC_REFERENCE, v);
++    const rsx_raw_hooks* raw = gcm_raw();
++    if (raw && raw->sync) {
++        if (m == 0x1D70u || m == 0x1D74u) raw->sync(raw->user, RSX_RAW_SYNC_BACKEND_RELEASE, m);
++        else if (m == 0x104u)  raw->sync(raw->user, RSX_RAW_SYNC_NOTIFY, v);
++        else if (m == 0x1800u) raw->sync(raw->user, RSX_RAW_SYNC_REPORT, v);
++        else if (m == 0x50u)   raw->sync(raw->user, RSX_RAW_SYNC_REFERENCE, v);
 +    }
      /* NV4097 back-end write / texture-read semaphore release: the label lands
       * inside rsx_process_method, so publish `get` past the command first, as
       * for NV406E RELEASE. */
-@@ -2380,7 +2408,8 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u3
+@@ -2380,7 +2420,8 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u3
      if (m == 0x1A8) s_report_dma = v;
      if (m == 0x1800) {
          const u32 off = v & 0xFFFFFFu, idx = off / 16u;
 -        const u32 val = (v >> 24) == 1u ? 0xFFFFu : 0u;
 +        u32 val = (v >> 24) == 1u ? 0xFFFFu : 0u;
-+        if (s_raw && s_raw->report_value) val = s_raw->report_value(s_raw->user, v >> 24, off, val);
++        if (raw && raw->report_value) val = raw->report_value(raw->user, v >> 24, off, val);
          const u64 ts = gcm_report_timestamp();
          const int main_mem = s_report_dma == 0xFEED0001u || s_report_dma == 0xBAD68000u;
          { static int rn = 0; if (PS3_LOG_FIRST(rn, 6)) printf("[GET_REPORT] type=%u off=0x%X dma=0x%08X%c", v >> 24, off, s_report_dma, 10); }
-@@ -2864,6 +2893,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2472,6 +2513,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+     if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
+     if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+     const int wdiag = gcm_word_diag();
++    const rsx_raw_hooks* const raw = gcm_raw();   /* loaded once per drain */
+     /* rsx_state feeds only the legacy vtable backend. With the draw engine
+      * up and no vtable registered, the state it builds is never read, and the
+      * only methods worth handing it are the ones with effects outside it
+@@ -2864,6 +2906,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      }
                      if (m == 0x64u)      s_sema_offset = v;
                      else if (m == 0x6Cu) {
-+                        if (s_raw && s_raw->sync) s_raw->sync(s_raw->user, RSX_RAW_SYNC_SEMAPHORE_RELEASE, s_sema_offset);
++                        if (raw && raw->sync) raw->sync(raw->user, RSX_RAW_SYNC_SEMAPHORE_RELEASE, s_sema_offset);
                          /* The RSX has fetched past a RELEASE before its
                           * semaphore write lands, so a guest that sees the
                           * label must also see `get` past the command. `get`
-@@ -3058,6 +3088,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2922,7 +2965,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+              * which can match, are skipped. Most of a frame's words come this
+              * way (God of War HD: about five million vertex-program microcode and
+              * constant words a second). */
+-            if (!wdiag && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
++            if (!wdiag && !raw && count && (subch == 0 || (subch == 1 && !s1_2d)) &&
+                 ((s_fifo_getoff + 4) >> 20) == ((s_fifo_getoff + count * 4) >> 20)) {
+                 const u32 dea = gcm_io2ea(s_fifo_getoff + 4);
+                 if (dea) {
+@@ -2954,6 +2997,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                               m, vm_read32(dea)); }
+                 if (subch == 7 && m == 0x0B00u) {
+                     extern void rsx_raise_user_cmd(u32 arg);
++                    if (raw && raw->method) raw->method(raw->user, 0xEB00u, vm_read32(dea));
++                    if (raw && raw->sync) raw->sync(raw->user, RSX_RAW_SYNC_USER_COMMAND, vm_read32(dea));
+                     rsx_raise_user_cmd(vm_read32(dea));
+                     /* A title that registered its handler with the HLE
+                      * cellGcmSetUserHandler has no lv2 interrupt thread
+@@ -3058,6 +3103,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  if (wdiag) { static int eng = -1;
                    if (eng < 0) eng = rsx_draw_engine_enabled();
                    if (eng) rsx_draw_engine_method((subch << 13) | m, vm_read32(dea)); }
-+                if (wdiag && s_raw && s_raw->method) s_raw->method(s_raw->user, (subch << 13) | m, vm_read32(dea));
++                if (raw && raw->method) raw->method(raw->user, (subch << 13) | m, vm_read32(dea));
  
                  /* RSX_LIVE_FEED_DBG=1: what the FIFO actually carries. Counted
                   * for any run, live engine or not, so the method stream and the
-@@ -3474,10 +3505,28 @@ s32 cellGcmSetDisplayBuffer(u32 bufferId, u32 offset, u32 pitch,
+@@ -3081,6 +3127,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                  * the draw-engine call above does. */
+                 { const u32 mfull = (subch << 13) | m;
+                 if (mfull == 0xEB00u || mfull == 0xEB04u) {
++                    if (raw && raw->sync) raw->sync(raw->user, RSX_RAW_SYNC_USER_COMMAND, vm_read32(dea));
+                     cellGcmQueueUserCommand(vm_read32(dea));
+                 } else if (mfull == 0xE920u || mfull == 0xE924u) {
+                     cellGcmSetFlipCommand(vm_read32(dea) & 7u);
+@@ -3474,10 +3521,27 @@ s32 cellGcmSetDisplayBuffer(u32 bufferId, u32 offset, u32 pitch,
          rsx_live_draw_set_display_buffer(bufferId, 0, offset, pitch, width, height);
      if (rsx_draw_engine_enabled())
          rsx_draw_engine_set_display_buffer(bufferId, 0, offset, pitch, width, height);
-+    if (s_raw && s_raw->display_buffer)
-+        s_raw->display_buffer(s_raw->user, bufferId, RSX_RAW_LOCATION_LOCAL, offset, pitch, width, height);
++    GCM_RAW(display_buffer, bufferId, RSX_RAW_LOCATION_LOCAL, offset, pitch, width, height);
  
      return CELL_OK;
  }
@@ -166,11 +263,11 @@ index 4929d89..86b77a8 100644
 +        fprintf(stderr, "[cellGcmSys] rsx_raw_hooks ABI %u, expected %u: not set\n", hooks->abi, RSX_RAW_HOOKS_ABI);
 +        return -1;
 +    }
-+    s_raw = hooks;
-+    if (s_raw && s_raw->display_buffer)
++    __atomic_store_n(&s_raw, hooks, __ATOMIC_RELEASE);
++    if (hooks && hooks->display_buffer)
 +        for (u32 i = 0; i < CELL_GCM_MAX_DISPLAY_BUFFER_NUM; i++)
 +            if (s_display_buffer_set[i])
-+                s_raw->display_buffer(s_raw->user, i, RSX_RAW_LOCATION_LOCAL, s_display_buffers[i].offset,
++                hooks->display_buffer(hooks->user, i, RSX_RAW_LOCATION_LOCAL, s_display_buffers[i].offset,
 +                                      s_display_buffers[i].pitch, s_display_buffers[i].width,
 +                                      s_display_buffers[i].height);
 +    return 0;
@@ -181,10 +278,10 @@ index 4929d89..86b77a8 100644
   * offscreen render-to-texture passes. */
 diff --git a/libs/video/rsx_raw_hooks.h b/libs/video/rsx_raw_hooks.h
 new file mode 100644
-index 0000000..e745310
+index 0000000..3e6fd02
 --- /dev/null
 +++ b/libs/video/rsx_raw_hooks.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,91 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
 + * rsx_raw_hooks: how ps3recomp's FIFO walker hands a renderer the raw RSX command stream.
@@ -233,6 +330,7 @@ index 0000000..e745310
 +#define RSX_RAW_SYNC_NOTIFY            3 /* NV4097 NOTIFY 0x0104; arg = its data word                   */
 +#define RSX_RAW_SYNC_REPORT            4 /* NV4097 GET_REPORT 0x1800; arg = its data word               */
 +#define RSX_RAW_SYNC_REFERENCE         5 /* NV406E SET_REFERENCE 0x0050 (published later); arg = value  */
++#define RSX_RAW_SYNC_USER_COMMAND      6 /* GCM user command 0xEB00/0xEB04, before the guest handler; arg = its data */
 +
 +/* RSX memory locations. */
 +#define RSX_RAW_LOCATION_LOCAL 0
@@ -265,7 +363,9 @@ index 0000000..e745310
 +    void (*idle)(void* user, uint32_t why);
 +} rsx_raw_hooks;
 +
-+/* Set before the first FIFO drain. NULL removes the table. Returns 0, or -1 if `abi` does not match. */
++/* Sets the table, which may happen while the walker and guest threads run: hooks start at the next call that loads
++ * it. NULL removes the table, but a hook already running on another thread may still finish, so the table and its
++ * `user` must outlive the process or every thread that calls hooks. Returns 0, or -1 if `abi` does not match. */
 +int rsx_raw_hooks_set(const rsx_raw_hooks* hooks);
 +
 +#ifdef __cplusplus

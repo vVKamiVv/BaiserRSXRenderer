@@ -26,6 +26,18 @@ endfunction()
 # The register file, vendored from ps3recomp (MIT): built as it is, with its own warning level.
 add_library(brr_rsx_dispatch STATIC third_party/ps3recomp/rsx_dispatch.c)
 target_include_directories(brr_rsx_dispatch PUBLIC third_party/ps3recomp)
+# ps3recomp's runtime has its own copy of this file with the same C names, and a port links both: rename this
+# copy's functions, for it and for every target that includes its header, so neither copy can stand in for the other.
+set(BRR_RSX_DISPATCH_FUNCTIONS
+    rsx_dispatch_init rsx_dispatch_method rsx_dispatch_seed_registers rsx_dispatch_seed_transform_constants
+    rsx_dispatch_seed_transform_program rsx_dsp_clear_color rsx_dsp_clear_zstencil rsx_dsp_fragment_program
+    rsx_dsp_get_index_array rsx_dsp_get_surface rsx_dsp_get_texture rsx_dsp_get_vertex_attr
+    rsx_dsp_get_vertex_texture rsx_dsp_get_viewport rsx_dsp_restart_index rsx_dsp_restart_index_enabled
+    rsx_dsp_shader_control rsx_dsp_vertex_data_base_index rsx_dsp_vertex_data_base_offset rsx_dsp_vertex_default
+    rsx_dsp_vp_start)
+foreach(fn IN LISTS BRR_RSX_DISPATCH_FUNCTIONS)
+    target_compile_definitions(brr_rsx_dispatch PUBLIC ${fn}=brr_${fn})
+endforeach()
 if(MSVC)
     target_compile_options(brr_rsx_dispatch PRIVATE /W3 /utf-8)
     target_compile_definitions(brr_rsx_dispatch PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -51,7 +63,7 @@ endif()
 # BRR_PS3RECOMP_DIR above, or a port that added ps3recomp before this directory.
 if(TARGET ps3recomp_runtime)
     add_library(baiser_rsx_ps3recomp STATIC src/ps3recomp_glue.c)
-    target_link_libraries(baiser_rsx_ps3recomp PUBLIC baiser_rsx ps3recomp_runtime)
+    target_link_libraries(baiser_rsx_ps3recomp PUBLIC baiser_rsx PRIVATE ps3recomp_runtime)
     brr_warnings(baiser_rsx_ps3recomp)
 endif()
 
@@ -63,12 +75,13 @@ if(BRR_BUILD_TESTS)
     FetchContent_MakeAvailable(stb)
 
     add_executable(brr_replay tools/brr_replay.c tools/image.c)
-    target_include_directories(brr_replay PRIVATE "${stb_SOURCE_DIR}")
+    target_include_directories(brr_replay SYSTEM PRIVATE "${stb_SOURCE_DIR}")
     target_link_libraries(brr_replay PRIVATE baiser_rsx)
     brr_warnings(brr_replay)
 
     add_executable(brr_scenes tests/scenes.c tools/image.c)
-    target_include_directories(brr_scenes PRIVATE "${stb_SOURCE_DIR}" tools)
+    target_include_directories(brr_scenes SYSTEM PRIVATE "${stb_SOURCE_DIR}")
+    target_include_directories(brr_scenes PRIVATE tools)
     target_link_libraries(brr_scenes PRIVATE baiser_rsx)
     brr_warnings(brr_scenes)
 
