@@ -60,6 +60,7 @@ static int mem_put(memstore* m, uint32_t location, uint32_t offset, const uint8_
 static uint8_t* mem_get(void* user, uint32_t location, uint32_t offset, uint32_t size)
 {
     const memstore* m = (const memstore*)user;
+    if (!size) return NULL;
     for (size_t i = m->n; i-- > 0;) {
         block* b = &m->b[i];
         if (b->location == location && offset >= b->offset && (uint64_t)offset - b->offset + size <= b->size)

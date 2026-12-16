@@ -21,6 +21,18 @@ static uint8_t g_mem[2][MEM_SIZE];
 static int g_watch_clean; /* what the test watch answers */
 static int g_watch_calls;
 static int g_failures;
+static int g_zero_size_asks; /* guest memory asked for with size 0: a size that wrapped */
+static int g_guest_calls;
+static int g_watch_mode;
+
+/* Watch mode 3 keeps a copy of each watched range and calls it written when the bytes differ, so like a real watch
+ * it sees every write, the renderer's own included. */
+#define MAX_WATCHES 4096
+static struct {
+    uint32_t loc, off, size;
+    uint8_t* copy;
+} g_watches[MAX_WATCHES];
+static uint32_t g_nwatches;
 
 #define CHECK(cond, ...)                                       \
     do {                                                       \
@@ -35,23 +47,37 @@ static int g_failures;
 static uint8_t* guest(void* user, uint32_t loc, uint32_t off, uint32_t size)
 {
     (void)user;
-    return loc <= MAIN && (uint64_t)off + size <= MEM_SIZE ? g_mem[loc] + off : NULL;
+    if (!size) g_zero_size_asks++;
+    g_guest_calls++;
+    return size && loc <= MAIN && (uint64_t)off + size <= MEM_SIZE ? g_mem[loc] + off : NULL;
 }
 
 static uint64_t watch(void* user, uint32_t loc, uint32_t off, uint32_t size)
 {
-    (void)user, (void)loc, (void)off, (void)size;
+    (void)user;
     g_watch_calls++;
-    return 1;
+    if (g_watch_mode != 3) return 1;
+    if (g_nwatches == MAX_WATCHES || (uint64_t)off + size > MEM_SIZE) return 0;
+    uint8_t* copy = (uint8_t*)malloc(size);
+    memcpy(copy, g_mem[loc] + off, size);
+    g_watches[g_nwatches].loc = loc;
+    g_watches[g_nwatches].off = off;
+    g_watches[g_nwatches].size = size;
+    g_watches[g_nwatches].copy = copy;
+    return ++g_nwatches;
 }
 
 static int clean_since(void* user, uint32_t loc, uint32_t off, uint32_t size, uint64_t epoch)
 {
-    (void)user, (void)loc, (void)off, (void)size, (void)epoch;
-    return g_watch_clean;
+    (void)user;
+    if (g_watch_mode != 3) return g_watch_clean;
+    if (!epoch || epoch > g_nwatches) return 0;
+    const uint32_t i = (uint32_t)epoch - 1;
+    return g_watches[i].loc == loc && g_watches[i].off == off && g_watches[i].size == size &&
+           !memcmp(g_watches[i].copy, g_mem[loc] + off, size);
 }
 
-/* watch: 0 none, 1 a watch that says nothing was written, 2 one that says everything was. */
+/* watch: 0 none, 1 a watch that says nothing was written, 2 one that says everything was, 3 one that compares. */
 static brr* make(int watch_mode)
 {
     brr_desc d;
@@ -63,7 +89,10 @@ static brr* make(int watch_mode)
         d.clean_since = clean_since;
     }
     g_watch_clean = watch_mode == 1;
+    g_watch_mode = watch_mode;
     g_watch_calls = 0;
+    for (uint32_t i = 0; i < g_nwatches; i++) free(g_watches[i].copy);
+    g_nwatches = 0;
     brr* r = brr_create(&d);
     if (!r) {
         fprintf(stderr, "no renderer\n");
@@ -142,8 +171,8 @@ typedef struct fmt_case {
     uint32_t rsx, bpp, x_and, x_or, raw;
 } fmt_case;
 
-/* A small target (written back at a label) loaded from random bytes, with two corner clears: the write-back covers
- * the whole target, so every pixel between the clears went into the GPU and came back. */
+/* A small target (written back at a label) over random bytes, with two corner clears: the cleared pixels go back in
+ * the format's layout, and the pixels between them, which the GPU didn't draw, stay as they were. */
 static void layout_case(const fmt_case* f, uint32_t loc, uint32_t w, uint32_t h)
 {
     const uint32_t off = 0x10000, rb = w * f->bpp, pitch = rb + 16, span = pitch * h;
@@ -154,7 +183,8 @@ static void layout_case(const fmt_case* f, uint32_t loc, uint32_t w, uint32_t h)
         for (uint32_t x = 0; x < w; x++) {
             uint8_t* p = expect + y * pitch + x * f->bpp;
             const int cleared = (x < 2 && y < 2) || (x >= w - 2 && y >= h - 2);
-            if (cleared) put_be(p, f->raw, f->bpp);
+            if (!cleared) continue;
+            put_be(p, f->raw, f->bpp);
             *p = (uint8_t)((*p & f->x_and) | f->x_or);
         }
     brr* r = make(0);
@@ -215,33 +245,47 @@ static void test_local_read(void)
     free(expect);
 }
 
-/* The game writes row 20 between two clears. Without a watch, the second clear's check finds the write; a watch that
- * says nothing was written is trusted, and one that says it was makes the check look. */
+/* Pixel (x, y) of the frame a flip of local `off` shows, as 0xRRGGBB. */
+static uint32_t frame_pixel(brr* r, uint32_t off, uint32_t pitch, uint32_t w, uint32_t h, uint32_t x, uint32_t y)
+{
+    brr_hooks(r)->display_buffer(brr_hooks(r)->user, 0, LOCAL, off, pitch, w, h);
+    brr_hooks(r)->flip(brr_hooks(r)->user, 0);
+    uint32_t fw = 0, fh = 0, rgb = 0xFFFFFFFFu;
+    uint8_t* rgba = NULL;
+    if (brr_read_frame(r, &fw, &fh, &rgba) == 0) {
+        if (x < fw && y < fh) {
+            const uint8_t* p = rgba + ((size_t)y * fw + x) * 4;
+            rgb = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+        }
+        brr_free(rgba);
+    }
+    return rgb;
+}
+
+static uint32_t mem_rgb(const uint8_t* p) { return ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+
+/* The game writes row 20 after a clear has loaded the target; a flip shows the target. Without a watch, the flip's
+ * check finds the write; a watch that says nothing was written is trusted, and one that says it was makes it look. */
 static void game_write_case(int watch_mode, int expect_game_row)
 {
-    const uint32_t off = 0x40000, c = 0xFF102030u;
-    uint8_t* expect = (uint8_t*)malloc(BIG_SPAN);
+    const uint32_t off = 0x40000;
     uint8_t row[BIG_PITCH];
     fill(g_mem[LOCAL] + off, BIG_SPAN);
-    memcpy(expect, g_mem[LOCAL] + off, BIG_SPAN);
+    const uint32_t before = mem_rgb(g_mem[LOCAL] + off + 20 * BIG_PITCH + 20);
     fill(row, sizeof row);
+    row[20 + 1] ^= 0x80; /* the pixel differs whatever the bytes came out as */
     brr* r = make(watch_mode);
     surface(r, 8, LOCAL, off, BIG_PITCH, BIG_W, BIG_H);
     scissor(r, 0, 0, 1, 1);
-    clear(r, c);
+    clear(r, 0xFF102030u);
     memcpy(g_mem[LOCAL] + off + 20 * BIG_PITCH, row, sizeof row);
-    scissor(r, BIG_W - 1, BIG_H - 1, 1, 1);
-    clear(r, c);
-    cpu_read(r, LOCAL, off, BIG_PITCH, BIG_PITCH, BIG_H);
-    if (expect_game_row) memcpy(expect + 20 * BIG_PITCH, row, sizeof row);
-    put_be(expect, c, 4);
-    put_be(expect + BIG_SPAN - 4, c, 4);
+    const uint32_t got = frame_pixel(r, off, BIG_PITCH, BIG_W, BIG_H, 5, 20);
+    const uint32_t want = expect_game_row ? mem_rgb(row + 20) : before;
     static const char* names[] = {"game write, no watch", "game write, watch says clean",
                                   "game write, watch says written"};
-    check_mem(names[watch_mode], LOCAL, off, expect, BIG_SPAN);
+    CHECK(got == want, "%s: pixel (5, 20) shows %06X, expected %06X", names[watch_mode], got, want);
     if (watch_mode) CHECK(g_watch_calls > 0, "%s: the watch was never armed", names[watch_mode]);
     brr_destroy(r);
-    free(expect);
 }
 
 static void test_game_writes(void)
@@ -327,6 +371,112 @@ static void test_display_from_memory(void)
     brr_destroy(r);
 }
 
+/* A label writes back what the GPU drew; the next check of that target, with nothing written since, asks the
+ * watch and reads no guest memory. */
+static void test_watch_after_write_back(void)
+{
+    const uint32_t off = 0x10000, w = 32, h = 32, pitch = 128;
+    fill(g_mem[LOCAL] + off, pitch * h);
+    brr* r = make(3);
+    surface(r, 8, LOCAL, off, pitch, w, h);
+    clear(r, 0xFF010203u);
+    label(r);
+    g_guest_calls = 0;
+    scissor(r, 0, 0, 1, 1);
+    clear(r, 0xFF040506u);
+    CHECK(!g_guest_calls, "after a write-back the watch was not trusted: %d guest reads", g_guest_calls);
+    brr_destroy(r);
+}
+
+/* The GPU draws part of each row and the game writes elsewhere in those rows: the write-back leaves the game's
+ * pixels, and the next check takes them into the target. Rows the GPU didn't draw, between two clears, are not
+ * written back at all. */
+static void test_partial_rows(void)
+{
+    const uint32_t off = 0x10000, w = 32, h = 32, pitch = 128, c = 0xFF112233u;
+    uint8_t* m = g_mem[LOCAL] + off;
+    fill(m, pitch * h);
+    brr* r = make(0);
+    surface(r, 8, LOCAL, off, pitch, w, h);
+    scissor(r, 0, 0, 16, 32);
+    clear(r, c);
+    put_be(m + 10 * pitch + 20 * 4, 0xFFAA55CCu, 4);
+    label(r);
+    CHECK(mem_rgb(m + 10 * pitch + 20 * 4) == 0xAA55CC, "partial rows: the write-back covered the game's pixel");
+    CHECK(mem_rgb(m + 10 * pitch + 5 * 4) == 0x112233, "partial rows: the drawn pixel was not written back");
+    const uint32_t shown = frame_pixel(r, off, pitch, w, h, 20, 10);
+    CHECK(shown == 0xAA55CC, "partial rows: the target shows %06X at (20, 10), expected the game's AA55CC", shown);
+    brr_destroy(r);
+
+    uint8_t row[128];
+    fill(m, pitch * h);
+    fill(row, sizeof row);
+    r = make(0);
+    surface(r, 8, LOCAL, off, pitch, w, h);
+    scissor(r, 0, 0, 2, 2);
+    clear(r, c);
+    scissor(r, 30, 30, 2, 2);
+    clear(r, c);
+    memcpy(m + 15 * pitch, row, sizeof row);
+    label(r);
+    CHECK(!memcmp(m + 15 * pitch, row, sizeof row), "disjoint clears: a row the GPU didn't draw was written back");
+    brr_destroy(r);
+}
+
+/* A display buffer taller than the target at its offset: the target goes to memory and the whole display is read
+ * from there. */
+static void test_display_larger(void)
+{
+    const uint32_t off = 0xC0000, w = 64, pitch = 256;
+    uint8_t* m = g_mem[LOCAL] + off;
+    fill(m, pitch * 64);
+    const uint32_t below = mem_rgb(m + 50 * pitch + 10 * 4);
+    brr* r = make(0);
+    surface(r, 8, LOCAL, off, pitch, w, 32);
+    clear(r, 0xFF336699u);
+    const uint32_t top = frame_pixel(r, off, pitch, w, 64, 10, 10);
+    CHECK(top == 0x336699, "larger display: (10, 10) shows %06X, expected the target's 336699", top);
+    const uint32_t low = frame_pixel(r, off, pitch, w, 64, 10, 50);
+    CHECK(low == below, "larger display: (10, 50) shows %06X, expected memory's %06X", low, below);
+    brr_destroy(r);
+}
+
+/* A target that grows keeps what the GPU drew; the new part comes from guest memory. */
+static void test_grow(void)
+{
+    const uint32_t off = 0xE0000, pitch = 256, c = 0xFF445566u, c2 = 0xFF778899u;
+    uint8_t* m = g_mem[LOCAL] + off;
+    uint8_t* expect = (uint8_t*)malloc(pitch * 32);
+    fill(m, pitch * 32);
+    memcpy(expect, m, pitch * 32);
+    brr* r = make(0);
+    surface(r, 8, LOCAL, off, pitch, 32, 16);
+    clear(r, c);
+    surface(r, 8, LOCAL, off, pitch, 64, 32);
+    scissor(r, 63, 31, 1, 1);
+    clear(r, c2);
+    cpu_read(r, LOCAL, off, pitch, pitch, 32);
+    for (uint32_t y = 0; y < 16; y++) fill_value(expect + y * pitch, 32, c);
+    put_be(expect + 31 * pitch + 63 * 4, c2, 4);
+    check_mem("grown target", LOCAL, off, expect, pitch * 32);
+    const uint32_t shown = frame_pixel(r, off, pitch, 64, 32, 40, 20);
+    CHECK(shown == mem_rgb(expect + 20 * pitch + 40 * 4), "grown target: the new part shows %06X", shown);
+    brr_destroy(r);
+    free(expect);
+}
+
+/* A surface whose memory spans exactly 4 GB: 1x2 pixels, pitch 0xFFFFFFFC. Its span must not wrap to 0 bytes. */
+static void test_span_4gb(void)
+{
+    brr* r = make(0);
+    g_zero_size_asks = 0;
+    surface(r, 8, MAIN, 0, 0xFFFFFFFCu, 1, 2);
+    clear(r, 0xFF000000u);
+    label(r);
+    CHECK(!g_zero_size_asks, "a 4 GB span asked for guest memory of size 0 (%d times)", g_zero_size_asks);
+    brr_destroy(r);
+}
+
 int main(void)
 {
     test_layouts();
@@ -335,6 +485,11 @@ int main(void)
     test_walker_writes();
     test_alias();
     test_display_from_memory();
+    test_span_4gb();
+    test_watch_after_write_back();
+    test_partial_rows();
+    test_display_larger();
+    test_grow();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

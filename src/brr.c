@@ -39,14 +39,20 @@
 #define REG_SCISSOR_H      0x08C0
 #define REG_SCISSOR_V      0x08C4
 
+/* One row of a target: guest memory as the renderer last saw it, and the pixels [x0, x1) the GPU drew that guest
+ * memory doesn't have yet (none while x1 is 0). */
+typedef struct row_state {
+    uint64_t hash;
+    uint16_t x0, x1;
+} row_state;
+
 typedef struct target {
     uint32_t location, offset, pitch, width, height; /* width and height in samples for an antialiased surface */
     const brr_surface_format* fmt;
     SDL_GPUTexture* tex;
-    /* What the GPU drew that guest memory doesn't have yet: [dx0, dx1) x [dy0, dy1), none while dx1 is 0. */
+    /* The bounds of the rows' drawn pixels: [dx0, dx1) x [dy0, dy1), none while dx1 is 0. */
     uint32_t dx0, dy0, dx1, dy1;
-    /* Guest memory as the renderer last saw it, one hash per row; valid while `known`. */
-    uint64_t* rows;
+    row_state* rows; /* `height` of them; the hashes are valid while `known` */
     int known;
     uint64_t epoch; /* the page-write watch's epoch for that look, or 0 */
     int stale;      /* something may have written the memory since the look, whatever the epoch says */
@@ -225,7 +231,8 @@ static uint64_t target_span(const target* t) { return span_of(t->pitch, row_byte
 static uint8_t* target_mem(brr* r, const target* t, uint32_t y0, uint32_t rows, int look)
 {
     const uint32_t rb = row_bytes(t);
-    if (!rows || t->pitch < rb || (uint64_t)t->offset + target_span(t) > 0x100000000ull) return NULL;
+    const uint64_t span = target_span(t);
+    if (!rows || t->pitch < rb || span > 0xFFFFFFFFu || (uint64_t)t->offset + span > 0x100000000ull) return NULL;
     const uint32_t off = t->offset + y0 * t->pitch, size = (uint32_t)span_of(t->pitch, rb, rows);
     if (look) return guest_bytes(r, t->location, off, size);
     return r->guest ? r->guest(r->guest_user, t->location, off, size) : NULL;
@@ -285,7 +292,7 @@ static void upload_rect(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint
 /* Remember rows [y0, y1) of guest memory as they are now; `mem` is row y0. */
 static void remember(target* t, const uint8_t* mem, uint32_t y0, uint32_t y1)
 {
-    for (uint32_t y = y0; y < y1; y++) t->rows[y] = brr_hash(mem + (size_t)(y - y0) * t->pitch, row_bytes(t));
+    for (uint32_t y = y0; y < y1; y++) t->rows[y].hash = brr_hash(mem + (size_t)(y - y0) * t->pitch, row_bytes(t));
 }
 
 /* The whole target from guest memory, or cleared to 0 where its memory is not mapped. */
@@ -320,8 +327,9 @@ static void validate(brr* r, target* t)
         int changed = 0;
         if (y < t->height) {
             const uint64_t h = brr_hash(mem + (size_t)y * t->pitch, rb);
-            changed = h != t->rows[y];
-            t->rows[y] = h;
+            changed = h != t->rows[y].hash;
+            t->rows[y].hash = h;
+            if (changed) t->rows[y].x0 = t->rows[y].x1 = 0; /* the row is memory's now */
         }
         if (changed && run == UINT32_MAX) run = y;
         if (!changed && run != UINT32_MAX) {
@@ -373,30 +381,47 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
     if (!pending) return;
     submit(r);
     SDL_WaitForGPUIdle(r->dev);
+    /* The watch sees the renderer's own writes too, and targets can share pages: ask it about every target first,
+     * write them all, then start it again on each. */
+    int was_clean[BRR_MAX_TARGETS];
+    for (uint32_t i = 0; i < n; i++) was_clean[i] = tbs[i] && target_clean(r, ts[i]);
     for (uint32_t i = 0; i < n; i++) {
         if (!tbs[i]) continue;
         target* t = ts[i];
-        const uint32_t w = t->dx1 - t->dx0, h = t->dy1 - t->dy0, bpp = t->fmt->bpp;
+        const uint32_t w = t->dx1 - t->dx0, bpp = t->fmt->bpp, rb = row_bytes(t);
         uint8_t* mem = target_mem(r, t, 0, t->height, 0);
         const uint8_t* src = (const uint8_t*)SDL_MapGPUTransferBuffer(r->dev, tbs[i], false);
         if (mem && src) {
-            for (uint32_t y = 0; y < h; y++)
-                brr_host_to_mem(t->fmt, src + (size_t)y * w * bpp,
-                                mem + (size_t)(t->dy0 + y) * t->pitch + (size_t)t->dx0 * bpp, w);
-            /* The watch sees the renderer's own write too, so it starts again after it. If something else wrote
-             * the target since the last look, the next validate looks anyway. */
-            const int was_clean = target_clean(r, t);
-            t->epoch = watch_target(r, t);
-            t->stale |= !was_clean;
-            if (t->known) {
-                remember(t, mem + (size_t)t->dy0 * t->pitch, t->dy0, t->dy1);
-            } else {
-                remember(t, mem, 0, t->height);
-                t->known = 1;
+            /* Only the pixels drawn in each row go back. A row that something else also wrote since the last look
+             * keeps its old hash, so the next validate loads the merged row. */
+            for (uint32_t y = t->dy0; y < t->dy1; y++) {
+                row_state* rs = &t->rows[y];
+                if (!rs->x1) continue;
+                uint8_t* m = mem + (size_t)y * t->pitch;
+                const int other_wrote = t->known && brr_hash(m, rb) != rs->hash;
+                brr_host_to_mem(t->fmt, src + ((size_t)(y - t->dy0) * w + (rs->x0 - t->dx0)) * bpp,
+                                m + (size_t)rs->x0 * bpp, rs->x1 - rs->x0);
+                if (other_wrote) t->stale = 1;
+                else if (t->known) rs->hash = brr_hash(m, rb);
+                rs->x0 = rs->x1 = 0;
+            }
+            if (!t->known) {
+                /* Loaded as zeroes while its memory was unmapped: the rows not drawn come from memory now. */
+                for (uint32_t y = 0; y < t->height; y++) t->rows[y].hash = 0;
+                t->known = t->stale = 1;
             }
             t->dx0 = t->dy0 = t->dx1 = t->dy1 = 0;
         }
         if (src) SDL_UnmapGPUTransferBuffer(r->dev, tbs[i]);
+        if (!mem || !src) {
+            SDL_ReleaseGPUTransferBuffer(r->dev, tbs[i]);
+            tbs[i] = NULL; /* nothing written: the watch stays as it was */
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (!tbs[i]) continue;
+        ts[i]->epoch = watch_target(r, ts[i]);
+        ts[i]->stale |= !was_clean[i];
         SDL_ReleaseGPUTransferBuffer(r->dev, tbs[i]);
     }
 }
@@ -466,7 +491,7 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
         return NULL;
     }
     SDL_GPUTexture* tex = new_texture(r, fmt->sdl, nw, nh);
-    uint64_t* rows = tex ? (uint64_t*)calloc(nh, sizeof *rows) : NULL;
+    row_state* rows = tex ? (row_state*)calloc(nh, sizeof *rows) : NULL;
     if (!rows) {
         fprintf(stderr, "[brr] render target %ux%u: %s\n", nw, nh, tex ? "out of memory" : SDL_GetError());
         if (tex) SDL_ReleaseGPUTexture(r->dev, tex);
@@ -500,6 +525,7 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
         SDL_EndGPUCopyPass(cp);
     }
     SDL_ReleaseGPUTexture(r->dev, t->tex);
+    memcpy(rows, t->rows, oh * sizeof *rows); /* the drawn pixels stay drawn */
     free(t->rows);
     t->tex = tex;
     t->rows = rows;
@@ -522,6 +548,11 @@ static void mark_drawn(target* t, uint32_t x0, uint32_t y0, uint32_t x1, uint32_
     x1 = SDL_min(x1, t->width);
     y1 = SDL_min(y1, t->height);
     if (x1 <= x0 || y1 <= y0) return;
+    for (uint32_t y = y0; y < y1; y++) {
+        row_state* rs = &t->rows[y];
+        rs->x0 = (uint16_t)(rs->x1 ? SDL_min(rs->x0, x0) : x0);
+        rs->x1 = (uint16_t)SDL_max(rs->x1, x1);
+    }
     if (!t->dx1) {
         t->dx0 = x0;
         t->dy0 = y0;
@@ -539,13 +570,27 @@ static void mark_drawn(target* t, uint32_t x0, uint32_t y0, uint32_t x1, uint32_
  * with the same run go up as one rectangle. */
 typedef struct span_rect {
     uint32_t x0, x1, y0, y1;
+    uint32_t uploads; /* rectangles uploaded so far for one write */
 } span_rect;
 
+/* A write whose runs make more rectangles than this goes up as their bounding rectangle, so one call can't make the
+ * renderer upload millions of times. shortcut: that rectangle may cover pixels the GPU drew and the write didn't. */
+#define BRR_MAX_WRITE_RECTS 64u
+
+/* Where no row of the rectangle holds pixels the GPU drew, whole rows come from memory, so other writes to those rows
+ * since the last look come too. shortcut: next to drawn pixels only the written ones do, and a row's earlier writes
+ * by something else elsewhere in it are taken as seen. */
 static void upload_written(brr* r, target* t, const span_rect* q)
 {
     const uint8_t* mem = target_mem(r, t, q->y0, q->y1 - q->y0, 1);
     if (!mem) return;
-    upload_rect(r, t, mem + (size_t)q->x0 * t->fmt->bpp, q->x0, q->y0, q->x1, q->y1);
+    uint32_t x0 = q->x0, x1 = q->x1, y = q->y0;
+    while (y < q->y1 && !t->rows[y].x1) y++;
+    if (y == q->y1) {
+        x0 = 0;
+        x1 = t->width;
+    }
+    upload_rect(r, t, mem + (size_t)x0 * t->fmt->bpp, x0, q->y0, x1, q->y1);
     if (t->known) remember(t, mem, q->y0, q->y1);
 }
 
@@ -562,8 +607,21 @@ static void written_bytes(brr* r, target* t, uint64_t lo, uint64_t hi, span_rect
             q->y1++;
             continue;
         }
-        if (q->x1) upload_written(r, t, q);
-        *q = (span_rect){x0, x1, y, y + 1};
+        if (q->x1 && q->uploads >= BRR_MAX_WRITE_RECTS) {
+            q->x0 = SDL_min(q->x0, x0);
+            q->x1 = SDL_max(q->x1, x1);
+            q->y0 = SDL_min(q->y0, y);
+            q->y1 = SDL_max(q->y1, y + 1);
+            continue;
+        }
+        if (q->x1) {
+            upload_written(r, t, q);
+            q->uploads++;
+        }
+        q->x0 = x0;
+        q->x1 = x1;
+        q->y0 = y;
+        q->y1 = y + 1;
     }
 }
 
@@ -573,7 +631,7 @@ static void wrote_into(brr* r, target* t, uint32_t offset, uint32_t pitch, uint3
 {
     if (!rbytes || !rows || t->pitch < row_bytes(t)) return;
     const uint64_t t0 = t->offset, t1 = t0 + target_span(t);
-    span_rect q = {0, 0, 0, 0};
+    span_rect q = {0, 0, 0, 0, 0};
     if (pitch <= rbytes) {
         /* Runs that touch or overlap are one run. */
         const uint64_t lo = SDL_max((uint64_t)offset, t0), hi = SDL_min(offset + span_of(pitch, rbytes, rows), t1);
@@ -758,11 +816,11 @@ static void take_flip(brr* r, uint32_t id)
         r->front_h = d.height;
     }
     target* t = find_target(r, d.location, d.offset);
-    if (t && t->pitch == d.pitch && (t->fmt->rsx == 4 || t->fmt->rsx == 5 || t->fmt->rsx == 8)) {
+    if (t && t->pitch == d.pitch && t->width >= d.width && t->height >= d.height &&
+        (t->fmt->rsx == 4 || t->fmt->rsx == 5 || t->fmt->rsx == 8)) {
         validate(r, t);
-        const uint32_t w = SDL_min(d.width, t->width), h = SDL_min(d.height, t->height);
-        if (w < d.width || h < d.height) clear_texture(r, r->front, argb_to_fcolor(0xFF000000u));
-        blit(r, t->tex, 0, 0, w, h, r->front, 0, 0, w, h, SDL_GPU_LOADOP_LOAD, SDL_GPU_FILTER_NEAREST);
+        blit(r, t->tex, 0, 0, d.width, d.height, r->front, 0, 0, d.width, d.height, SDL_GPU_LOADOP_LOAD,
+             SDL_GPU_FILTER_NEAREST);
     } else {
         /* The display reads guest memory there, so what the GPU drew over it goes back first. */
         flush_range(r, d.location, d.offset, span_of(d.pitch, d.width * 4u, d.height), 0, NULL);
@@ -861,6 +919,7 @@ static void hook_guest_read(void* user, uint32_t location, uint32_t offset, uint
                             uint32_t rows)
 {
     brr* r = (brr*)user;
+    take_flips(r);
     flush_range(r, location, offset, span_of(pitch, rbytes, rows), 0, NULL);
     const uint32_t w[5] = {location, offset, pitch, rbytes, rows};
     record(r, BRR_REC_GUEST_READ, w, 5, NULL, 0);
@@ -871,6 +930,7 @@ static void hook_guest_wrote(void* user, uint32_t location, uint32_t offset, uin
                              uint32_t rows)
 {
     brr* r = (brr*)user;
+    take_flips(r);
     const uint64_t size = span_of(pitch, rbytes, rows);
     for (uint32_t i = 0; i < r->ntargets; i++)
         if (overlaps(&r->targets[i], location, offset, size))
