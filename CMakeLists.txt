@@ -45,7 +45,7 @@ endif()
 
 # The renderer. It needs nothing from ps3recomp at link time: everything arrives through the hook table and the
 # guest-memory callback, so the replay host and the tests build without ps3recomp.
-add_library(baiser_rsx STATIC src/brr.c src/capture.c)
+add_library(baiser_rsx STATIC src/brr.c src/capture.c src/surface.c)
 target_include_directories(baiser_rsx PUBLIC include)
 target_link_libraries(baiser_rsx PUBLIC SDL3::SDL3-static PRIVATE brr_rsx_dispatch)
 brr_warnings(baiser_rsx)
@@ -96,6 +96,12 @@ if(BRR_BUILD_TESTS)
                  COMMAND brr_replay "${_scene_dir}/${s}.brrc" --golden "${g}" --out "${_scene_dir}/${s}.png")
         set_tests_properties(scene_${s} PROPERTIES FIXTURES_REQUIRED scenes)
     endforeach()
+
+    # Render targets and guest memory, with guest memory in the test process.
+    add_executable(brr_memory_test tests/memory.c)
+    target_link_libraries(brr_memory_test PRIVATE baiser_rsx)
+    brr_warnings(brr_memory_test)
+    add_test(NAME memory COMMAND brr_memory_test)
 
     # A record whose size wraps in 32 bits must be refused, not read past the end of the file.
     add_test(NAME capture_bad_record COMMAND brr_replay "${_scene_dir}/bad_record.brrc")

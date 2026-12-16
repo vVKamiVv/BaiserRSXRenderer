@@ -19,17 +19,26 @@ extern "C" {
 
 typedef struct brr brr;
 
-/* Guest memory: a pointer to `size` readable bytes at (location, offset), or NULL where none are mapped.
- * location is RSX_RAW_LOCATION_LOCAL or RSX_RAW_LOCATION_MAIN; offset is an RSX offset in that location. */
-typedef const uint8_t* (*brr_guest_fn)(void* user, uint32_t location, uint32_t offset, uint32_t size);
+/* Guest memory: a pointer to `size` bytes at (location, offset), or NULL where none are mapped. The renderer reads
+ * them, and writes render targets back into them. location is RSX_RAW_LOCATION_LOCAL or RSX_RAW_LOCATION_MAIN;
+ * offset is an RSX offset in that location. */
+typedef uint8_t* (*brr_guest_fn)(void* user, uint32_t location, uint32_t offset, uint32_t size);
+
+/* A page-write watch over guest memory, such as ps3recomp's vm_watch. `watch` starts watching a range and returns an
+ * epoch, or 0 when it cannot; `clean_since` returns 1 when nothing has written the range since that epoch. Without
+ * one, the renderer compares guest memory with what it last saw instead. */
+typedef uint64_t (*brr_watch_fn)(void* user, uint32_t location, uint32_t offset, uint32_t size);
+typedef int (*brr_clean_since_fn)(void* user, uint32_t location, uint32_t offset, uint32_t size, uint64_t epoch);
 
 typedef struct brr_desc {
     const char* title;   /* window title */
     uint32_t width;      /* window size */
     uint32_t height;
     int headless;        /* no window: flips only fill the frame that brr_read_frame returns */
-    brr_guest_fn guest;  /* may be NULL: then nothing is read from guest memory */
-    void* guest_user;
+    brr_guest_fn guest;  /* may be NULL: then nothing is read from or written to guest memory */
+    void* guest_user;    /* passed to guest, watch and clean_since */
+    brr_watch_fn watch;  /* both may be NULL */
+    brr_clean_since_fn clean_since;
     /* Record every hook call and every guest-memory read to this file (brr/capture.h), or NULL. When NULL, the
      * BRR_CAPTURE environment variable is used instead, if it is set. */
     const char* capture_path;
