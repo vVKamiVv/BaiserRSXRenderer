@@ -25,7 +25,7 @@
 #define BRR_MAX_DISPLAY_DIM 4096u
 /* Surfaces are at most 4096x4096 on the RSX, and an antialiased one is held at up to twice that per axis. */
 #define BRR_MAX_TARGET_DIM 8192u
-/* Local colour targets this small are written back at every label too (docs/plan.md, "Correct by default"). */
+/* Local targets this small, colour or depth, are written back at every label too (docs/plan.md, "Correct by default"). */
 #define BRR_SMALL_TARGET 4096u
 #define BRR_MAX_PAINT 8 /* one per host texture format surface.h uses */
 
@@ -93,8 +93,9 @@ struct brr {
     SDL_GPUTexture* paint[BRR_MAX_PAINT];
     SDL_GPUTextureFormat paint_fmt[BRR_MAX_PAINT];
 
-    /* Depth targets go through shaders, since SDL3 copies no depth or stencil between textures and memory. Made at
-     * the first depth clear: zs_state 1 when ready, -1 when this GPU can't have them. */
+    /* Depth targets go through shaders: SDL3's Vulkan backend copies depth and stencil to and from buffers both at
+     * once, which Vulkan forbids, and Direct3D 12 copies depth only as whole subresources. Made at the first depth
+     * clear: zs_state 1 when ready, -1 when this GPU can't have them. */
     int zs_state;
     int no_d24s8;
     SDL_GPUShader* sh[4]; /* fullscreen, const, load, pack */
