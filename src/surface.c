@@ -48,8 +48,8 @@ float brr_depth_to_host(const brr_surface_format* f, uint32_t depth)
         const uint32_t e = (depth >> 12) & 15u, m = depth & 0xFFFu;
         return ldexpf((float)(m + (e ? 4096u : 0u)), (e ? (int)e : 1) - 28);
     }
-    default: {
-        const uint32_t bits = depth << 6;
+    default: { /* 24-bit float depth */
+        const uint32_t bits = (depth << 5) + 0x00800000u;
         float z;
         memcpy(&z, &bits, 4);
         return z;

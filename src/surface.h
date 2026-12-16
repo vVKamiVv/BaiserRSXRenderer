@@ -43,11 +43,9 @@ const brr_surface_format* brr_color_format(uint32_t rsx);
 const brr_surface_format* brr_zeta_format(uint32_t depth, int is_float, int no_d24s8);
 
 /* A depth pixel's depth bits (16 or 24 of them) as the value the host texture holds. The host holds unorm depth as
- * d / (2^n - 1), 16-bit float depth exactly, and 24-bit float depth as the guest's fp32 bits shifted right by 1
- * (d << 6), so depth above 1 stays below the host's limit of 1.
- * shortcut: that leaves 24-bit float depth bits from 0xFE0000 up (2^127 and more, infinity, NaN) at the limit, and
- * those from 1 to 0x1FFFF (below 2^-125) host denormals that a GPU may flush to 0; nothing a game draws lands
- * there. Revisit if a game's depth holds such values. */
+ * d / (2^n - 1) and 16-bit float depth exactly. 24-bit float depth reaches 2^128 and infinity, past the host's limit
+ * of 1, so the host holds the float with bits (d << 5) + 0x00800000: in order, never a denormal a GPU could flush,
+ * and below 2^-62, so all 2^24 values come back exact. */
 float brr_depth_to_host(const brr_surface_format* f, uint32_t depth);
 
 /* `pixels` pixels between the guest-memory and host layouts. */

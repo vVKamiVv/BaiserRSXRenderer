@@ -120,6 +120,7 @@ struct brr {
 
     brr_capture* cap; /* written under `lock` */
 
+    uint64_t cmd_bytes; /* transient GPU memory the open command buffer holds (spent) */
     uint32_t last_clear;
     uint32_t flips;
 };
@@ -163,6 +164,16 @@ static void submit(brr* r)
 {
     if (r->cmd) SDL_SubmitGPUCommandBuffer(r->cmd);
     r->cmd = NULL;
+    r->cmd_bytes = 0;
+}
+
+/* Textures and transfer buffers released while a command buffer uses them live until it completes. Past this much,
+ * the buffer is submitted, so a run of loads with nothing between them to submit can't take all GPU memory. */
+#define BRR_CMD_BUDGET (256ull << 20)
+static void spent(brr* r, uint64_t bytes)
+{
+    r->cmd_bytes += bytes;
+    if (r->cmd_bytes > BRR_CMD_BUDGET) submit(r);
 }
 
 static void submit_and_wait(brr* r)
@@ -170,6 +181,7 @@ static void submit_and_wait(brr* r)
     if (!r->cmd) return;
     SDL_GPUFence* f = SDL_SubmitGPUCommandBufferAndAcquireFence(r->cmd);
     r->cmd = NULL;
+    r->cmd_bytes = 0;
     if (f) {
         SDL_WaitForGPUFences(r->dev, true, &f, 1);
         SDL_ReleaseGPUFence(r->dev, f);
@@ -495,8 +507,8 @@ static void zs_load(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint32_t
                 dst[(size_t)w * h * 4u + (size_t)y * w + x] = t->fmt->stencil ? (uint8_t)word : 0;
             }
         SDL_UnmapGPUTransferBuffer(r->dev, tb);
-        SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd(r));
-        for (int i = 0; i < 2; i++) {
+        SDL_GPUCopyPass* cp = cmd(r) ? SDL_BeginGPUCopyPass(cmd(r)) : NULL;
+        for (int i = 0; cp && i < 2; i++) {
             SDL_GPUTextureTransferInfo src;
             SDL_GPUTextureRegion region;
             SDL_zero(src);
@@ -511,8 +523,8 @@ static void zs_load(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint32_t
             region.d = 1;
             SDL_UploadToGPUTexture(cp, &src, &region, false);
         }
-        SDL_EndGPUCopyPass(cp);
-        SDL_GPURenderPass* pass = zs_pass(r, t, SDL_GPU_LOADOP_LOAD, NULL);
+        if (cp) SDL_EndGPUCopyPass(cp);
+        SDL_GPURenderPass* pass = cp ? zs_pass(r, t, SDL_GPU_LOADOP_LOAD, NULL) : NULL;
         if (pass) {
             const SDL_GPUTextureSamplerBinding b[2] = {{zt, r->nearest}, {st, r->nearest}};
             SDL_BindGPUFragmentSamplers(pass, 0, b, 2);
@@ -533,6 +545,7 @@ static void zs_load(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint32_t
     if (tb) SDL_ReleaseGPUTransferBuffer(r->dev, tb);
     if (zt) SDL_ReleaseGPUTexture(r->dev, zt);
     if (st) SDL_ReleaseGPUTexture(r->dev, st);
+    spent(r, (uint64_t)w * h * 10u);
 }
 
 /* A depth target's drawn bounds as guest bits for write-back: depth into out[0] (R32_UINT), stencil into out[1]
@@ -552,7 +565,7 @@ static int zs_pack(brr* r, target* t, SDL_GPUTexture* out[2])
     ct.texture = out[0];
     ct.load_op = SDL_GPU_LOADOP_DONT_CARE;
     ct.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd(r), &ct, 1, NULL);
+    SDL_GPURenderPass* pass = cmd(r) ? SDL_BeginGPURenderPass(cmd(r), &ct, 1, NULL) : NULL;
     if (!pass) return 0;
     const SDL_GPUTextureSamplerBinding b = {t->tex, r->nearest};
     const uint32_t u[4] = {t->fmt->zeta - 1u, 0, 0, 0};
@@ -568,7 +581,10 @@ static int zs_pack(brr* r, target* t, SDL_GPUTexture* out[2])
     SDL_SetGPUStencilReference(pass, 0xFF);
     for (uint32_t i = 0; i < 8; i++) {
         SDL_GPUGraphicsPipeline* p = zs_pipe(r, t->fmt->sdl, ZS_PACK_BIT0 + (int)i);
-        if (!p) break;
+        if (!p) {
+            SDL_EndGPURenderPass(pass);
+            return 0; /* no partial stencil goes back */
+        }
         const float u2[8] = {(float)(1u << i) / 255.0f, 0, 0, 0, 0, 0, 0, 0};
         SDL_PushGPUFragmentUniformData(cmd(r), 0, u2, sizeof u2);
         zs_draw(pass, p, w, h, t->dx0, t->dy0, t->dx1, t->dy1);
@@ -631,6 +647,7 @@ static void upload_rect(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint
         SDL_EndGPUCopyPass(cp);
     }
     SDL_ReleaseGPUTransferBuffer(r->dev, tb);
+    spent(r, (uint64_t)w * h * bpp);
 }
 
 /* The target's drawn bounds, from its rows. */
@@ -862,6 +879,11 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
     target* t = find_target(r, location, offset);
     /* A depth target that grows goes the same way: SDL3 can't copy part of one depth texture into another. */
     if (t && (t->fmt != fmt || t->pitch != pitch || (fmt->zeta && (w > t->width || h > t->height)))) {
+        if (t->fmt == fmt && t->pitch == pitch) {
+            /* It covers both sizes from now on, so sizes that take turns don't reload it at every clear. */
+            w = SDL_max(w, t->width);
+            h = SDL_max(h, t->height);
+        }
         write_back(r, &t, 1);
         drop_target(r, t);
         t = NULL;
@@ -1063,8 +1085,6 @@ static SDL_GPUTexture* paint_for(brr* r, const brr_surface_format* fmt, SDL_FCol
 
 /* ---- clears -------------------------------------------------------------------------------------------------- */
 
-/* CLEAR_SURFACE. The area is the scissor intersected with the surface clip, as Mesa's nv30 driver bounds a
- * clear with SCISSOR_HORIZ/VERT (src/gallium/drivers/nouveau/nv30/nv30_clear.c). */
 /* The depth and stencil part of CLEAR_SURFACE, into the zeta surface (SURFACE_ZETA_OFFSET, SURFACE_PITCH_Z). */
 static void clear_zeta(brr* r, const rsx_dispatch* rsx, const rsx_dsp_surface* s, u32 mask, u32 x0, u32 y0, u32 x1,
                        u32 y1)
@@ -1080,6 +1100,8 @@ static void clear_zeta(brr* r, const rsx_dispatch* rsx, const rsx_dsp_surface* s
         mark_drawn(t, x0, y0, x1, y1);
 }
 
+/* CLEAR_SURFACE. The area is the scissor intersected with the surface clip, as Mesa's nv30 driver bounds a
+ * clear with SCISSOR_HORIZ/VERT (src/gallium/drivers/nouveau/nv30/nv30_clear.c). */
 static void on_clear(void* user, const rsx_dispatch* rsx, u32 mask)
 {
     brr* r = (brr*)user;
