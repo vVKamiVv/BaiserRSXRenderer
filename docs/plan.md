@@ -1,7 +1,8 @@
 # Plan
 
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
-order. Step 1 (the skeleton) is done; see [building.md](building.md) for how to build and test it.
+order. Step 1 (the skeleton) and the first part of step 2 are done; see [building.md](building.md) for how to build
+and test them.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
 References under `port/` are to [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) at `1b95f51`.
@@ -212,11 +213,22 @@ the render targets' contents at the start of the frame.
 
 1. **Skeleton (done).** Renderer library on SDL3's GPU API, hook-table patches, colour clears, flips and present,
    captures, `brr_replay`, synthetic golden-image tests, and ps3recomp's host clear scene on Windows.
-2. **Render targets and memory.**
-   - Targets tracked by memory range, in their own formats.
-   - Write-back and loading driven by the page-write tracking.
-   - The 2D engines and NV0039 on the GPU.
-   - Labels and reports written after the GPU work before them completes.
+2. **Render targets and memory (under way).**
+   - Done:
+     - colour targets tracked by memory range and held in their own formats: every colour format except G8B8, with
+       clears for all of them except the two float formats;
+     - targets loaded from the PS3's memory when it changes, found by the page-write tracking when it is on and by
+       hashing each row when it is off;
+     - write-back of main-memory targets and small local targets at each label and report, and of any target before
+       a CPU copy by ps3recomp's command-buffer walk (the walker) reads its memory;
+     - the walker's CPU writes copied into the targets over them;
+     - labels and reports written only after the GPU work before them has finished.
+   - Left:
+     - depth and stencil targets;
+     - swizzled targets;
+     - G8B8, and clears of the two float formats;
+     - the 2D engines and NV0039 on the GPU. Until then, the 2D engines stay CPU copies made by ps3recomp's walker,
+       which reports them to the renderer through the `guest_read` and `guest_wrote` hooks.
 3. **Shaders.** The decoder, the intermediate form, the emitter, the interpreter fallback and the disk cache.
 4. **Textures.**
    - Every format, with swizzled and tiled layouts.
@@ -230,14 +242,17 @@ the render targets' contents at the start of the frame.
 ## Hardware facts
 
 The renderer's defaults for these facts come from two kinds of evidence: test results that RPCS3 contributors
-recorded on a real PS3 and posted on GitHub, and RPCS3 changes that fixed games. Each fact is coded in one function,
-with a test pinned to the current default, so a later hardware result changes one place.
+recorded on a real PS3 and posted on GitHub, and RPCS3 changes that fixed games. Where neither covers a fact, the
+default follows what RPCS3's or Mesa's source does, read for the facts only. Each fact is coded in one place, with a
+test pinned to the current default, so a later hardware result changes one place.
 
 | Fact | Default | Evidence |
 |---|---|---|
 | 24-bit float depth | E8M16 with bias 127: the fp32 bits shifted right by 7. Depth values above 1 are stored. A clear stores the clear value's bits unchanged. | The PS3 output of a depth-format test, posted on RPCS3 issue #19726. RPCS3 PR #19758 changed RPCS3 to match it. |
 | Swizzle unit for texels wider than 4 bytes | 4-byte words, not whole texels. ps3recomp swizzles whole texels, which is wrong. | RPCS3 PR #18627 made this change and fixed three games. |
 | Tiled main memory | The tile address formula that matches the PS3 dump. RPCS3's formula and ps3recomp's `rsx_tile_address` both match it. The bank comes from bits 4-5 of the tile word. | The formula: a PS3 dump of tiled main memory at pitch 8192, banks 0-3 (RPCS3 PR #19785). The bank bits: RPCS3 PR #20071, which fixed a game. |
+| Colour surfaces in guest memory | Each pixel is one big-endian word: 16 bits for R5G6B5 and X1R5G5B5, 8 for B8, 32 for the other formats. The two float formats store one big-endian word per component (16-bit halves for W16Z16Y16X16, 32-bit floats for W32Z32Y32X32) in the order X, Y, Z, W. The X formats (X1R5G5B5, X8R8G8B8, X8B8G8R8) write their unused bits as 0 (Z variants) or 1 (O variants). G8B8: unknown (see "Open questions"). Coded in `src/surface.c`; `tests/memory.c` pins the 11 formats that have clears; the two float formats have no target until they have clears. | The byte swaps and channel order that RPCS3 applies to each surface format when it moves one to or from guest memory (`rpcs3/Emu/RSX/GL/GLRenderTargets.cpp`, `GLTexture.cpp`), and its comment "Prefix o = 1, z = 0". No PS3 test recorded. |
+| Colour clear value | CLEAR_SURFACE writes COLOR_CLEAR_VALUE's bits as one pixel of the surface's format: the low 16 bits for a 16-bit format, the low 8 bits for B8, all 32 bits for the 32-bit formats. The two float formats: unknown (see "Open questions"). Coded in `brr_clear_value` (`src/surface.c`) and pinned by `tests/memory.c`. | Mesa's nv30 driver packs the clear colour in the surface's own format (`src/gallium/drivers/nouveau/nv30/nv30_clear.c`, `pack_rgba`). No PS3 test recorded. |
 | Anti-aliasing sample positions | Unknown. Anti-aliased surfaces are drawn supersampled, one pixel per sample, instead of with host MSAA. The positions go in one table. | None recorded |
 
 ## Open questions
@@ -249,7 +264,10 @@ with a test pinned to the current default, so a later hardware result changes on
   - swizzled render targets with texels wider than 4 bytes;
   - what bits 14 and 29 of a vertex instruction's D0 word do to the condition codes. Their meanings come only from
     envytools' field names and from how Mesa's nv30 driver sets them;
-  - the anti-aliasing sample positions.
+  - the anti-aliasing sample positions;
+  - how a G8B8 colour surface lies in guest memory;
+  - what CLEAR_SURFACE writes to the two float colour formats (F_W16Z16Y16X16, F_W32Z32Y32X32), whose pixels are
+    wider than COLOR_CLEAR_VALUE's 32 bits.
 
   A PSL1GHT test program can cover these. RPCS3 can run it to check the program itself. Only a run on a real PS3,
   once one is available, settles the facts.
@@ -260,7 +278,7 @@ Ideas taken from Project Pyrrhus's patches (MIT) are credited in the README, and
 behind each reused idea. Any code copied from it goes in its own file with its MIT notice.
 
 Tables copied from Mesa's nv30 driver (MIT) go in their own files, with the MIT notice and the Mesa commit they came
-from. RPCS3 (GPL-2.0) is read for design only; none of its code is copied.
+from. RPCS3 (GPL-2.0) is read for design and hardware facts only; none of its code is copied.
 
 `rsx_dispatch.c` and `rsx_dispatch.h` are vendored from ps3recomp at `e85647a` (MIT) in
 [third_party/ps3recomp/](../third_party/ps3recomp/) with its [LICENSE](../third_party/ps3recomp/LICENSE). CMake

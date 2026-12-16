@@ -5,10 +5,10 @@ A GPU renderer for PS3 static recompilations built on
 RSX) to draw, on Direct3D 12, Vulkan or Metal through SDL3's GPU API. It is the PS3 sibling of
 [BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer), which does the same for PSP recomps.
 
-> **Early stage: it cannot draw a game yet.** Step 1 of [docs/plan.md](docs/plan.md) is done. The renderer fills
-> render targets with a colour (a clear) and shows finished frames on screen. Drawing shapes, textures and the game's
-> shaders are later steps of the plan. The plan also lists the gaps in ps3recomp's renderers that this renderer is
-> meant to close.
+> **Early stage: it cannot draw a game yet.** Step 1 of [docs/plan.md](docs/plan.md) and the first part of step 2
+> are done. The renderer fills render targets with a colour (a clear), keeps them in step with the PS3's memory, and
+> shows finished frames on screen. Drawing shapes, textures and the game's shaders are later steps of the plan.
+> The plan also lists the gaps in ps3recomp's renderers that this renderer is meant to close.
 
 **No game data is in this repository.** The renderer only draws the commands a recompiled game sends it at run time.
 Its tests use no game files.
@@ -28,7 +28,16 @@ It is meant to handle the rest:
 - occlusion queries;
 - presenting the frame.
 
-So far it handles colour clears and presenting the frame. The rest comes in later steps.
+So far it handles colour clears, presenting the frame, and the first part of keeping render targets (the images
+the RSX draws into) in step with the PS3's memory:
+- each colour render target is kept in its own colour format;
+- the renderer loads a new target from the PS3's memory, and loads again any rows that something else wrote there;
+- it writes what the GPU drew back into that memory before ps3recomp copies from it, and at the points where the
+  game waits for the GPU (for targets in main memory and small ones in video memory).
+
+Depth and stencil targets, swizzled targets and the RSX's 2D engines (which copy and scale images) on the GPU are
+not done yet. The rest comes in later steps.
+[docs/building.md](docs/building.md#render-targets-and-guest-memory) explains the details.
 
 This repository holds two patches for ps3recomp, in [patches/](patches/README.md):
 - the first adds a hook table (`rsx_raw_hooks`) that passes the renderer those methods;
@@ -62,9 +71,12 @@ ps3recomp, what each test checks, and how to record and replay captures.
 
 The renderer is tested without any game:
 - **Synthetic scenes.** [tests/scenes.c](tests/scenes.c) writes short, hand-made RSX command streams: clears limited
-  to a rectangle, two display buffers, several render targets at once, antialiased surfaces, and bad sizes the
-  renderer must refuse. The reference image for each scene is worked out from the scene's own numbers, not drawn by
-  the renderer.
+  to a rectangle, two display buffers, several render targets at once, antialiased surfaces, a frame shown before a
+  later write into it, and bad sizes the renderer must refuse. The reference image for each scene is worked out from
+  the scene's own numbers, not drawn by the renderer.
+- **Memory test.** [tests/memory.c](tests/memory.c) keeps a stand-in for the PS3's memory inside the test program.
+  It checks that render targets load from that memory, take what something else writes there, and are written back
+  to it in each format's own byte layout.
 - **Captures and `brr_replay`.** A capture file records everything the renderer receives. `brr_replay` draws a
   capture again and compares the frame with a reference image.
 - **ps3recomp's test harness.** With the patches applied, ps3recomp's own default clear scene runs through
