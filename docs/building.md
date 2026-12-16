@@ -28,8 +28,8 @@ ctest --test-dir build -C Release
 ```
 
 For single-configuration generators such as Ninja, pass `-DCMAKE_BUILD_TYPE=Release` at configure time and omit
-`--config Release` and `-C Release`. Executables (`brr_replay`, `brr_scenes`) are written to `build/Release/` on
-multi-configuration generators and to `build/` on single-configuration generators.
+`--config Release` and `-C Release`. Executables (`brr_replay`, `brr_scenes`, `brr_memory_test`) are written to
+`build/Release/` on multi-configuration generators and to `build/` on single-configuration generators.
 
 To build only the renderer library (`baiser_rsx` and `brr_rsx_dispatch`) without `brr_replay`, `brr_scenes` or the
 tests, pass `-DBRR_BUILD_TESTS=OFF`.
@@ -51,8 +51,9 @@ $env:SDL_GPU_DRIVER = "direct3d12"; ctest --test-dir build -C Release
 $env:SDL_GPU_DRIVER = "vulkan"; ctest --test-dir build -C Release
 ```
 
-The ten standalone tests pass on both `direct3d12` and `vulkan` in an MSVC build. The two extra tests enabled with
-`ps3recomp` (below) are tested on `direct3d12`.
+The twelve standalone tests pass on both `direct3d12` and `vulkan` in an MSVC build. A `clang-cl` build with
+`ps3recomp` (below) runs fourteen tests: the twelve standalone tests and two `ps3recomp` tests. All fourteen pass on
+`direct3d12`.
 
 ### What the tests check
 
@@ -63,8 +64,16 @@ Key terms used in the tests:
 - A **display buffer** is a buffer in **guest memory** (the emulated PS3's main RAM or RSX local video memory)
   registered for presentation. A **flip** switches the active display buffer to become the visible frame.
 - **Pitch** is the stride in bytes between consecutive rows of pixels in memory.
+- A **render target** is the GPU texture the renderer keeps for a surface the RSX draws into. The surface's bytes
+  in guest memory are the target's **guest memory**. **Write-back** copies what the GPU drew into a target back into
+  that memory.
+- The **walker** is `ps3recomp`'s FIFO walker: the thread that reads the game's RSX commands and calls the
+  renderer's hooks. It also does some copies in guest memory on the CPU (a **walker CPU copy**) and tells the
+  renderer before it reads and after it writes.
+- A **label** is a value the RSX writes to guest memory when it reaches a point in its commands. The game reads it
+  to know the GPU work before that point is done. In these tests, a label is a call to the renderer's `sync` hook.
 
-The standalone test suite runs ten CTest cases (each `scene_*` test writes its rendered PNG to
+The standalone test suite runs twelve CTest cases (each `scene_*` test writes its rendered PNG to
 `<build>/scenes/<name>.png`, and writes `<build>/scenes/<name>.diff.png` on a pixel mismatch):
 
 - **`make_scenes`**: runs `brr_scenes` into `<build>/scenes`, generating the synthetic `.brrc` captures and
@@ -83,6 +92,33 @@ The standalone test suite runs ten CTest cases (each `scene_*` test writes its r
   A8R8G8B8 with a 320-byte pitch and white padding bytes past each 256-byte row.
 - **`scene_bad_pitch`**: a `1x3` display buffer with pitch `0x80000000`, which overflows 32-bit span arithmetic; must
   output a black frame rather than read past the 4 bytes in guest memory.
+- **`scene_flip_then_write`**: a `64x32` target is cleared to blue and flipped, and then a walker CPU copy writes
+  green into row 16 of it. The frame must show the target as it was at the flip, all blue. This checks that
+  `brr_replay` takes the flip at its record and not at the copy that follows it.
+- **`memory`**: runs `brr_memory_test` (`tests/memory.c`). The test keeps guest memory in its own process, so it
+  needs no capture and no `ps3recomp`. It checks that:
+  - each of the 11 formats with clears (see "Colour formats") is written back at a label in its guest-memory
+    layout, with the unused bits of the X formats set; this runs for small local targets and once for a target in
+    main memory;
+  - a large local target stays on the GPU at a label, and is written back before a walker CPU copy reads its memory;
+  - walker CPU copies into a cleared target change only the pixels they wrote: a rectangle, a run across the end of
+    one row and the start of the next, and runs at twice the target's pitch;
+  - a walker write over a drawn row and undrawn rows keeps the drawn pixels it didn't write, and takes the undrawn
+    rows from guest memory whole;
+  - a walker write over 400 rows, drawn and undrawn in turn, reaches the target in full, past the limit of 64
+    uploads for one write;
+  - a write by the game to a target's memory is found without a watch, is ignored when a watch says nothing was
+    written, and is found when a watch says it was. After a write-back at a label, the next check trusts the watch
+    and reads no guest memory;
+  - in rows where the GPU drew only some pixels, write-back keeps the game's pixels next to the drawn ones, and rows
+    the GPU didn't draw are not written back;
+  - a target that grows keeps what the GPU drew, and loads the new part from guest memory;
+  - a `B8` surface at the offset of an `A8R8G8B8` target first writes that target back;
+  - a flip that is queued before a walker CPU copy and taken during it writes the target back without losing the
+    copy's pixels;
+  - a display buffer over an `A8B8G8R8` target, and one taller than the target at its offset, are read from guest
+    memory;
+  - a surface whose memory spans exactly 4 GB never asks for 0 bytes of guest memory.
 - **`capture_bad_record`**: a crafted capture whose `BRR_REC_MEMORY` byte count (`0xFFFFFFFD`) wraps to 0 when rounded
   up in 32 bits; `brr_replay` must reject it with `"is cut short"`.
 
@@ -138,7 +174,13 @@ Exit codes:
 A capture records every hook call the renderer receives and every slice of guest memory the renderer reads during those
 calls. Guest-memory reads are written as `BRR_REC_MEMORY` records immediately before the hook record that read them.
 Flips are written when the render thread processes them (after any guest-memory read they trigger), so replaying the
-records in order reproduces the live inputs.
+records in order reproduces the live inputs. `brr_replay` takes each flip at its record, before it reads the next
+record.
+
+Before a clear into a render target, or a flip that shows one, the renderer checks the target's guest memory for
+writes by something else (see "The page-write watch"). Each check that reads memory reads the target's whole memory,
+and a capture records all of it: about 3.7 MB for one `1280x720` `A8R8G8B8` target. Without `ps3recomp`'s page-write
+watch, every check reads memory, so these captures grow by that much at every check.
 
 To record a capture when running `ps3recomp_host` or a game port linked with `baiser_rsx_ps3recomp`, set the
 `BRR_CAPTURE` environment variable to the output path before starting the program (for example,
@@ -218,23 +260,123 @@ to create the renderer without a window. Flips then fill only the offscreen fron
 currently links SDL2, whose C symbols clash with SDL3. Support off Windows waits until `ps3recomp` moves from SDL2 to
 SDL3.
 
-## Current status (step 1)
+### The page-write watch
 
-Step 1 ("Skeleton" in [docs/plan.md](plan.md)) implements:
+Before a clear into a render target, or a flip that shows one, the renderer checks whether something else (such as
+the game's PPU code or an SPU) wrote the target's guest memory since the renderer last looked. It then loads the rows
+that changed into the target. `ps3recomp`'s page-write watch (`runtime/memory/vm_watch.h`) can make that check
+cheap. The watch is off unless the environment variable `PS3RECOMP_VM_WRITE_WATCH` is set to `1` before the program
+starts.
+
+- **With the watch on**, `brr_backend_init` in `src/ps3recomp_glue.c` passes it to the renderer as `brr_desc.watch`
+  and `brr_desc.clean_since`. While the watch says nothing has written a target's memory pages since the last look,
+  the check reads no guest memory. When it says something has, the check reads and hashes the memory as below.
+- **With the watch off**, every check reads the target's whole memory and compares a hash of each row with the hash
+  from the last look. The result is the same, but each check costs a read of the whole target, and a capture records
+  all of that memory at each check (see "Recording and inspecting capture files").
+
+## Current status (step 1 and the first part of step 2)
+
+Step 1 ("Skeleton" in [docs/plan.md](plan.md)) and the first part of step 2 ("Render targets and memory")
+implement the following.
 
 - Colour clears (`CLEAR_SURFACE` with all four RGBA channels enabled), clipped to the intersection of the scissor
   rectangle and the surface clip.
 - Up to four colour targets per clear (multiple render targets, MRT).
 - Antialiased surfaces held at sample resolution, with pixel-space scissor coordinates scaled to sample resolution.
-- All colour targets held as RGBA8 (`R8G8B8A8_UNORM`), up to 64 targets and up to `8192x8192`.
-- Flips and present for up to 8 display buffers (up to `4096x4096`), showing either a matching render target or guest
-  memory read as big-endian A8R8G8B8.
+- Up to 64 colour targets, each up to `8192x8192`, each held in a texture format that matches its RSX format (see
+  "Colour formats"). Only a colour clear creates a target.
+- Flips and present for up to 8 display buffers, each up to `4096x4096` (see "Display buffers").
 
-Not implemented yet:
+### Render targets and guest memory
 
-- Depth and stencil clears (logged once to `stderr` and ignored).
-- Partial colour-channel mask clears (logged once to `stderr` and skipped).
-- Draws, textures, shaders, 2D engines, occlusion queries and write-back of render targets to guest memory.
+A target is identified by its location (local or main memory) and its offset.
+
+- **Loading.** A new target is loaded from its guest memory, or cleared to 0 where that memory is not mapped.
+- **Checks.** Before a clear into a target, or a flip that shows it straight from the GPU, the renderer reloads the
+  rows that something else wrote since it last looked (see "The page-write watch").
+- **Drawn pixels.** For each row of a target, the renderer keeps the span of pixels, from the leftmost to the
+  rightmost, that the GPU drew and guest memory doesn't have yet. Write-back copies only those spans.
+- **Labels and reports.** The `sync` hook runs before each label, report, notify or reference write, and before each
+  GCM user command: the points the game can order against GPU output. At each `sync`, the renderer writes back
+  every target in main memory and every local target of at most 4096 pixels (samples, for an antialiased target).
+  It then waits until the GPU has finished all submitted work. The walker makes the write after the hook returns.
+- **Walker reads.** Before a walker CPU copy reads guest memory (the `guest_read` hook), the renderer writes back the
+  targets over that memory. Larger local targets are written back only here, or when a flip or another surface
+  needs their memory.
+- **Walker writes.** After a walker CPU copy writes guest memory (the `guest_wrote` hook), the targets over that
+  memory take the written pixels. In a row where the GPU drew something, a target takes only the written pixels. In
+  a row where it drew nothing, it takes the whole row from guest memory. After 64 uploads for one write, the rest of
+  the write goes up as one rectangle.
+- **SPU writes.** The `guest_wrote_ea` hook only records SPU writes in a capture. The next check of a target over
+  that memory finds them; `ps3recomp`'s page-write watch sees SPU DMA writes too, so with the watch on that check
+  is not skipped.
+- **Other surfaces over a target.** When a clear names a surface at a target's offset with another format or pitch,
+  or a surface that overlaps another target's memory, the renderer writes those targets back and drops them. The
+  new surface is then loaded from guest memory, so it sees what the GPU drew into the old targets.
+- **Growing.** When a clear names a wider or taller surface at a target's offset with the same format and pitch,
+  the target grows. It keeps what the GPU drew, and the new part is loaded from guest memory.
+
+Known limits:
+
+- A row is the unit of a check. If something else writes a row the GPU drew into before that row is written back,
+  the next check loads the whole row from guest memory, and the GPU's pixels in that row are lost. If the write-back
+  comes first, it copies only the drawn span, and the next check loads the row with both.
+- When one walker write needs more than 64 uploads, the last rectangle can also overwrite pixels the GPU drew that
+  the write did not touch.
+
+### Display buffers
+
+A flip shows a display buffer straight from a render target only when the target has the display buffer's location,
+offset and pitch, covers its width and height, and is `A8R8G8B8`, `X8R8G8B8_Z8R8G8B8` or `X8R8G8B8_O8R8G8B8`.
+Otherwise the renderer writes back the targets over the display buffer's memory and reads the frame from guest
+memory as big-endian A8R8G8B8. Either way, the frame's alpha is ignored.
+
+### Colour formats
+
+Each colour target is held in an SDL3 texture format with the same bits as its RSX format. In guest memory, a pixel
+is one big-endian word: 8, 16 or 32 bits wide. The two float formats store one big-endian word per component instead,
+in the order X, Y, Z, W. The texture holds the same words in little-endian byte order. The **X formats**
+(`X1R5G5B5_*`, `X8R8G8B8_*`, `X8B8G8R8_*`) have unused bits; write-back sets them to 0 for the `Z` variants and to 1
+for the `O` variants. If the GPU cannot render to a format, the renderer prints an error on `stderr` and does not
+create the target.
+
+| RSX format (`SURFACE_FORMAT`) | Value | Bytes per pixel | SDL3 texture format | Clears |
+|---|---|---|---|---|
+| `X1R5G5B5_Z1R5G5B5` | 1 | 2 | `B5G5R5A1_UNORM` | Yes |
+| `X1R5G5B5_O1R5G5B5` | 2 | 2 | `B5G5R5A1_UNORM` | Yes |
+| `R5G6B5` | 3 | 2 | `B5G6R5_UNORM` | Yes |
+| `X8R8G8B8_Z8R8G8B8` | 4 | 4 | `B8G8R8A8_UNORM` | Yes |
+| `X8R8G8B8_O8R8G8B8` | 5 | 4 | `B8G8R8A8_UNORM` | Yes |
+| `A8R8G8B8` | 8 | 4 | `B8G8R8A8_UNORM` | Yes |
+| `B8` | 9 | 1 | `R8_UNORM` | Yes |
+| `F_W16Z16Y16X16` | 11 | 8 | `R16G16B16A16_FLOAT` | No |
+| `F_W32Z32Y32X32` | 12 | 16 | `R32G32B32A32_FLOAT` | No |
+| `F_X32` | 13 | 4 | `R32_FLOAT` | Yes |
+| `X8B8G8R8_Z8B8G8R8` | 14 | 4 | `R8G8B8A8_UNORM` | Yes |
+| `X8B8G8R8_O8B8G8R8` | 15 | 4 | `R8G8B8A8_UNORM` | Yes |
+| `A8B8G8R8` | 16 | 4 | `R8G8B8A8_UNORM` | Yes |
+
+A clear writes the bits of `COLOR_CLEAR_VALUE` as one pixel of the surface's format: the low 16 bits for a 16-bit
+format, the low 8 bits for `B8`, and all 32 bits for a 32-bit format (as a 32-bit float for `F_X32`). Since only a
+clear creates a target, no target of the two float formats exists yet.
+
+### Not implemented yet
+
+- `G8B8` surfaces.
+- Clears of the two float formats (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`).
+- Swizzled render targets (surfaces stored in the RSX's swizzled layout rather than row by row).
+- Depth and stencil targets and clears.
+- Clears of only some colour channels.
+- Draws, textures, shaders and occlusion queries.
+- The 2D engines on the GPU. In `ps3recomp` they stay walker CPU copies, which reach the renderer through the
+  `guest_read` and `guest_wrote` hooks.
+- NV0039 (a memory-to-memory copy) on the GPU. `ps3recomp`'s walker copies nothing for NV0039; it logs only the
+  first methods it sees.
+
+The renderer prints a one-time warning on `stderr` the first time it skips each of these clears: depth or stencil
+(the colour part of the clear still runs), some colour channels only, `G8B8` or a float format (one shared warning),
+and swizzled targets.
 
 In `ps3recomp`'s host harness (`ps3recomp_host`), only the default clear scene passes. Its draw modes (`--draw`,
 `--tex`, `--tex-io`, `--depth`, `--quads`) fail as expected because drawing is not implemented yet. Its other
