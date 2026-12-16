@@ -797,17 +797,19 @@ static void swizzled(brr* r, uint32_t fmt, uint32_t zfmt, uint32_t lw, uint32_t 
     method(r, 0x0208, fmt | (zfmt << 5) | (2u << 8) | (lw << 16) | (lh << 24));
 }
 
-/* A clear of part of a swizzled colour surface over random bytes: the cleared pixels go back at their swizzled
- * places, and every other byte, past the surface's end too, stays. */
+/* Two clears of the same rows of a swizzled colour surface over random bytes, [0, a) and [b, w) where the surface is
+ * wide enough: the cleared pixels go back at their swizzled places, the loaded pixels between them go back as they
+ * were, and every other byte, past the surface's end too, stays. */
 static void swizzled_case(const fmt_case* f, uint32_t loc, uint32_t lw, uint32_t lh)
 {
     const uint32_t w = 1u << lw, h = 1u << lh, off = 0x30000, n = w * h * f->bpp + 64;
-    const uint32_t x0 = 1, y0 = h / 4, x1 = w * 3 / 4 + 1, y1 = h;
+    const uint32_t a = (w + 3) / 4, b = a + 1 + w / 4 < w ? a + 1 + w / 4 : w, y0 = h / 4;
     uint8_t* expect = (uint8_t*)malloc(n);
     fill(g_mem[loc] + off, n);
     memcpy(expect, g_mem[loc] + off, n);
-    for (uint32_t y = y0; y < y1; y++)
-        for (uint32_t x = x0; x < x1; x++) {
+    for (uint32_t y = y0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            if (x >= a && x < b) continue;
             uint8_t* p = expect + swz_index(x, y, lw, lh) * f->bpp;
             put_be(p, f->raw, f->bpp);
             *p = (uint8_t)((*p & f->x_and) | f->x_or);
@@ -815,8 +817,12 @@ static void swizzled_case(const fmt_case* f, uint32_t loc, uint32_t lw, uint32_t
     brr* r = make(0);
     surface(r, f->rsx, loc, off, 0x40, w, h);
     swizzled(r, f->rsx, 2, lw, lh);
-    scissor(r, x0, y0, x1 - x0, y1 - y0);
+    scissor(r, 0, y0, a, h - y0);
     clear(r, f->raw);
+    if (b < w) {
+        scissor(r, b, y0, w - b, h - y0);
+        clear(r, f->raw);
+    }
     label(r);
     char what[64];
     snprintf(what, sizeof what, "swizzled %s %ux%u", f->name, w, h);
@@ -837,29 +843,38 @@ static void test_swizzled_layouts(void)
         swizzled_case(&cases[i], LOCAL, 2, 4); /* taller than wide */
         swizzled_case(&cases[i], LOCAL, 3, 3);
     }
+    swizzled_case(&cases[0], LOCAL, 0, 3); /* one pixel wide */
+    swizzled_case(&cases[0], LOCAL, 3, 0); /* one pixel tall */
+    swizzled_case(&cases[0], LOCAL, 0, 0);
     swizzled_case(&cases[0], MAIN, 7, 5); /* written back at a label whatever its size */
 }
 
-/* The depth surface of a swizzled surface is swizzled too, with its own pixel size. */
+/* The depth surface of a swizzled surface is swizzled too, with its own pixel size. A Z24S8 stencil clear sends the
+ * loaded depth bits back beside it. */
 static void test_swizzled_depth(void)
 {
     for (uint32_t zfmt = 1; zfmt <= 2; zfmt++) {
         const uint32_t lw = 4, lh = 3, w = 16, h = 8, bpp = zfmt * 2, off = 0x38000, n = w * h * bpp + 64;
-        const uint32_t raw = 0x89ABCDEFu, bits = ZC_Z | ZC_S;
+        const uint32_t raw = 0x89ABCDEFu;
         uint8_t* m = g_mem[LOCAL] + off;
         fill(m, n);
         uint8_t* expect = (uint8_t*)malloc(n);
         memcpy(expect, m, n);
         for (uint32_t y = 2; y < 7; y++)
             for (uint32_t x = 3; x < 13; x++) {
+                const uint32_t bits = zfmt == 2 && y >= 5 ? ZC_S : ZC_Z | ZC_S;
                 uint8_t* p = expect + swz_index(x, y, lw, lh) * bpp;
                 put_be(p, zcleared(bpp, get_be(p, bpp), raw, bits), bpp);
             }
         brr* r = make(0);
         zeta(r, zfmt, 0, LOCAL, off, 0x40, w, h);
         swizzled(r, 8, zfmt, lw, lh);
-        scissor(r, 3, 2, 10, 5);
-        zclear(r, raw, bits);
+        scissor(r, 3, 2, 10, zfmt == 2 ? 3 : 5);
+        zclear(r, raw, ZC_Z | ZC_S);
+        if (zfmt == 2) {
+            scissor(r, 3, 5, 10, 2);
+            zclear(r, raw, ZC_S);
+        }
         label(r);
         check_mem(zfmt == 1 ? "swizzled Z16" : "swizzled Z24S8", LOCAL, off, expect, n);
         brr_destroy(r);
@@ -917,15 +932,76 @@ static void test_swizzled_alias(void)
     clear(r, 0x55555555u);
     for (uint32_t y = 4; y < 8; y++)
         for (uint32_t x = 0; x < 32; x++) put_be(expect + swz_index(x, y, 5, 3) * 4, 0x55555555u, 4);
+    /* back to 32x4: x 16 to 23 of rows 2 and 3 is pixels 72 to 95 there, and 132 and up in the 32x8 layout */
+    swizzled(r, 8, 2, 5, 2);
+    scissor(r, 16, 2, 8, 2);
+    clear(r, 0x66666666u);
+    for (uint32_t y = 2; y < 4; y++)
+        for (uint32_t x = 16; x < 24; x++) put_be(expect + swz_index(x, y, 5, 2) * 4, 0x66666666u, 4);
     surface(r, 8, LOCAL, off, 128, 32, 4);
     scissor(r, 20, 1, 6, 2);
     clear(r, 0x44444444u);
     for (uint32_t y = 1; y < 3; y++)
         for (uint32_t x = 20; x < 26; x++) put_be(expect + y * 128 + x * 4, 0x44444444u, 4);
+    /* and swizzled again over the linear surface, same pitch: row 3 is pixels below 32 there, in the first row */
+    swizzled(r, 8, 2, 5, 2);
+    scissor(r, 0, 3, 8, 1);
+    clear(r, 0x77777777u);
+    for (uint32_t x = 0; x < 8; x++) put_be(expect + swz_index(x, 3, 5, 2) * 4, 0x77777777u, 4);
     label(r);
     check_mem("one range as swizzled and linear surfaces", LOCAL, off, expect, n);
     brr_destroy(r);
     free(expect);
+}
+
+/* A display buffer over a swizzled target shows guest memory as it lies, row by row, not the surface's image. */
+static void test_swizzled_display(void)
+{
+    const uint32_t off = 0x58000;
+    brr* r = make(0);
+    surface(r, 8, LOCAL, off, 0x40, 8, 8);
+    swizzled(r, 8, 2, 3, 3);
+    scissor(r, 0, 0, 4, 8);
+    clear(r, 0xFFFF0000u);
+    scissor(r, 4, 0, 4, 8);
+    clear(r, 0xFF0000FFu);
+    /* display pixel (4, 0) is memory pixel 4, which is surface pixel (2, 0) */
+    const uint32_t got = frame_pixel(r, off, 32, 8, 8, 4, 0);
+    CHECK(got == 0xFF0000u, "display over a swizzled target: pixel (4, 0) shows %06X, expected FF0000", got);
+    brr_destroy(r);
+}
+
+/* The game writes a swizzled target's memory between two clears of the row it is in: hashing, or a watch that
+ * compares, finds the write, so the pixel between the clears goes back as the game wrote it. */
+static void test_swizzled_game_write(void)
+{
+    for (int watch_mode = 0; watch_mode <= 3; watch_mode += 3) {
+        const uint32_t lw = 4, lh = 4, off = 0x60000, n = 16 * 16 * 4;
+        uint8_t* m = g_mem[LOCAL] + off;
+        fill(m, n);
+        brr* r = make(watch_mode);
+        surface(r, 8, LOCAL, off, 0x40, 16, 16);
+        swizzled(r, 8, 2, lw, lh);
+        scissor(r, 0, 0, 16, 2);
+        clear(r, 0x01010101u);
+        uint8_t* game = m + swz_index(5, 8, lw, lh) * 4;
+        put_be(game, 0xC0FFEE00u, 4);
+        uint8_t* expect = (uint8_t*)malloc(n);
+        memcpy(expect, m, n);
+        for (uint32_t y = 0; y < 2; y++)
+            for (uint32_t x = 0; x < 16; x++) put_be(expect + swz_index(x, y, lw, lh) * 4, 0x01010101u, 4);
+        for (uint32_t x = 0; x < 3; x++) put_be(expect + swz_index(x, 8, lw, lh) * 4, 0x02020202u, 4);
+        for (uint32_t x = 8; x < 11; x++) put_be(expect + swz_index(x, 8, lw, lh) * 4, 0x02020202u, 4);
+        scissor(r, 0, 8, 3, 1);
+        clear(r, 0x02020202u);
+        scissor(r, 8, 8, 3, 1);
+        clear(r, 0x02020202u);
+        label(r);
+        check_mem(watch_mode ? "swizzled target written by the game, watch" : "swizzled target written by the game",
+                  LOCAL, off, expect, n);
+        brr_destroy(r);
+        free(expect);
+    }
 }
 
 int main(void)
@@ -953,6 +1029,8 @@ int main(void)
     test_swizzled_depth();
     test_swizzled_walker_write();
     test_swizzled_alias();
+    test_swizzled_display();
+    test_swizzled_game_write();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
