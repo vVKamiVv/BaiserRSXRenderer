@@ -1049,6 +1049,7 @@ static void mark_drawn(target* t, uint32_t x0, uint32_t y0, uint32_t x1, uint32_
 typedef struct span_rect {
     uint32_t x0, x1, y0, y1;
     uint32_t uploads; /* rectangles uploaded so far for one write */
+    int read;         /* a swizzled target's rows are in `lin` for this write */
 } span_rect;
 
 /* A write whose runs make more rectangles than this goes up as their bounding rectangle, so one call can't make the
@@ -1061,7 +1062,12 @@ typedef struct span_rect {
  * cap, earlier writes by something else elsewhere in the row are taken as seen. */
 static void upload_written(brr* r, target* t, span_rect* q)
 {
-    /* wrote_into has a swizzled target's rows in `lin` already */
+    /* A swizzled target's written pixels lie anywhere in its rows: all of them come out of memory at the write's
+     * first rectangle, in one recorded read. */
+    if (t->lin && !q->read) {
+        if (!target_mem(r, t, 0, t->height, 1)) return;
+        q->read = 1;
+    }
     const uint8_t* mem = t->lin ? t->lin + (size_t)q->y0 * row_bytes(t) : target_mem(r, t, q->y0, q->y1 - q->y0, 1);
     if (!mem) return;
     for (uint32_t y = q->y0; y < q->y1;) {
@@ -1133,11 +1139,8 @@ static void written_bytes(brr* r, target* t, uint64_t lo, uint64_t hi, span_rect
 static void wrote_into(brr* r, target* t, uint32_t offset, uint32_t pitch, uint32_t rbytes, uint32_t rows)
 {
     if (!rbytes || !rows || t->pitch < row_bytes(t)) return;
-    /* A swizzled target's written pixels lie anywhere in its rows: all of them come out of memory once, in one
-     * recorded read. */
-    if (t->lin && !target_mem(r, t, 0, t->height, 1)) return;
     const uint64_t t0 = t->offset, t1 = t0 + target_span(t);
-    span_rect q = {0, 0, 0, 0, 0};
+    span_rect q = {0, 0, 0, 0, 0, 0};
     if (pitch <= rbytes) {
         /* Runs that touch or overlap are one run. */
         const uint64_t lo = SDL_max((uint64_t)offset, t0), hi = SDL_min(offset + span_of(pitch, rbytes, rows), t1);
