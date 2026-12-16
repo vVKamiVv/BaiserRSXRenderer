@@ -441,6 +441,45 @@ static void test_display_larger(void)
     brr_destroy(r);
 }
 
+/* A flip queued from another thread is taken during the walker's write. The write reaches the target first: through
+ * memory, for a display buffer over an A8B8G8R8 target, the walker's pixels survive the target's write-back. */
+static void test_flip_during_write(void)
+{
+    const uint32_t off = 0x10000, w = 64, h = 32, pitch = 256;
+    uint8_t* m = g_mem[LOCAL] + off;
+    fill(m, pitch * h);
+    brr* r = make(0);
+    surface(r, 16, LOCAL, off, pitch, w, h);
+    clear(r, 0xFF0000FFu);
+    brr_hooks(r)->display_buffer(brr_hooks(r)->user, 0, LOCAL, off, pitch, w, h);
+    brr_hooks(r)->flip(brr_hooks(r)->user, 0);
+    put_be(m + 5 * pitch + 10 * 4, 0xFF00FF00u, 4);
+    cpu_wrote(r, LOCAL, off + 5 * pitch + 10 * 4, pitch, 4, 1);
+    cpu_read(r, LOCAL, off, pitch, pitch, h);
+    CHECK(mem_rgb(m + 5 * pitch + 10 * 4) == 0x00FF00, "flip during a walker write: the walker's pixel is %06X",
+          mem_rgb(m + 5 * pitch + 10 * 4));
+    brr_destroy(r);
+}
+
+/* A walker write over a drawn row and undrawn rows: the undrawn ones come from memory whole, so a game pixel
+ * elsewhere in them comes too. */
+static void test_write_mixed_rows(void)
+{
+    const uint32_t off = 0x10000, w = 64, h = 64, pitch = 256;
+    uint8_t* m = g_mem[LOCAL] + off;
+    fill(m, pitch * h);
+    brr* r = make(0);
+    surface(r, 8, LOCAL, off, pitch, w, h);
+    scissor(r, 0, 0, 16, 1);
+    clear(r, 0xFF123456u);
+    put_be(m + 30 * pitch + 40 * 4, 0xFFABCDEFu, 4);
+    for (uint32_t y = 0; y < h; y++) fill(m + y * pitch, 64);
+    cpu_wrote(r, LOCAL, off, pitch, 64, h);
+    const uint32_t shown = frame_pixel(r, off, pitch, w, h, 40, 30);
+    CHECK(shown == 0xABCDEF, "mixed rows: (40, 30) shows %06X, expected the game's ABCDEF", shown);
+    brr_destroy(r);
+}
+
 /* A target that grows keeps what the GPU drew; the new part comes from guest memory. */
 static void test_grow(void)
 {
@@ -490,6 +529,8 @@ int main(void)
     test_partial_rows();
     test_display_larger();
     test_grow();
+    test_flip_during_write();
+    test_write_mixed_rows();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
