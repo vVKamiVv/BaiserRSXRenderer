@@ -71,14 +71,15 @@ int brr_capture_next(brr_capture_reader* rd, brr_capture_record* rec)
     if (rd->size - rd->pos < 12) return -1;
     uint32_t h[3];
     memcpy(h, rd->data + rd->pos, 12);
-    const size_t body = (size_t)h[1] * 4 + ((h[2] + 3u) & ~3u);
-    if (h[1] > 0x3FFFFFFFu || rd->size - rd->pos - 12 < body) return -1;
+    /* In 64 bits: a byte count near 4 GiB must not wrap when it is rounded up to a multiple of 4. */
+    const uint64_t body = (uint64_t)h[1] * 4u + (((uint64_t)h[2] + 3u) & ~(uint64_t)3u);
+    if (body > rd->size - rd->pos - 12) return -1;
     rec->type = h[0];
     rec->nwords = h[1];
     rec->words = (const uint32_t*)(rd->data + rd->pos + 12);
     rec->nbytes = h[2];
     rec->bytes = rd->data + rd->pos + 12 + (size_t)h[1] * 4;
-    rd->pos += 12 + body;
+    rd->pos += 12 + (size_t)body;
     return 1;
 }
 

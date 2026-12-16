@@ -203,6 +203,27 @@ static void scene_cpu_display(scene* s)
     flip(s, 0);
 }
 
+/* A display pitch so large that pitch * (rows - 1) wraps in 32 bits: the frame must come out black, not read past the
+ * four bytes the capture holds. */
+static void scene_bad_pitch(scene* s)
+{
+    const uint32_t where[2] = {0, 0}, px = 0xFFFFFFFFu;
+    brr_capture_write(s->c, BRR_REC_MEMORY, where, 2, &px, 4);
+    display(s, 0, 0, 0x80000000u, 1, 3);
+    flip(s, 0);
+}
+
+/* A MEMORY record claiming 0xFFFFFFFD bytes, whose padded size wraps to 0 in 32 bits, and then the file ends: the
+ * reader must call the file cut short. Written by hand, since the writer would write the bytes. */
+static int write_bad_record(const char* path)
+{
+    const uint32_t words[] = {BRR_CAPTURE_MAGIC, BRR_CAPTURE_VERSION, BRR_REC_MEMORY, 2, 0xFFFFFFFDu, 0, 0};
+    FILE* f = fopen(path, "wb");
+    if (!f) return 1;
+    const int bad = fwrite(words, sizeof words, 1, f) != 1;
+    return fclose(f) != 0 || bad;
+}
+
 typedef struct scene_def {
     const char* name;
     void (*write)(scene*);
@@ -217,6 +238,7 @@ static const scene_def k_scenes[] = {
     {"mrt_clear", scene_mrt_clear, W, H},
     {"aa_scissor", scene_aa_scissor, W, H},
     {"cpu_display", scene_cpu_display, 64, 32},
+    {"bad_pitch", scene_bad_pitch, 1, 3},
 };
 
 int main(int argc, char** argv)
@@ -252,6 +274,9 @@ int main(int argc, char** argv)
         brr_capture_close(s.c);
         free(s.expect);
     }
+    char bad[1024];
+    snprintf(bad, sizeof bad, "%s/bad_record.brrc", out);
+    if (write_bad_record(bad) != 0) rc = 1;
     printf("[scenes] %zu scene(s) written to %s\n", SDL_arraysize(k_scenes), out);
     return rc;
 }
