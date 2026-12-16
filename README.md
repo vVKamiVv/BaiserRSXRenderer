@@ -1,12 +1,14 @@
 # BaiserRSXRenderer
 
 A GPU renderer for PS3 static recompilations built on
-[ps3recomp](https://github.com/sp00nznet/ps3recomp). It is meant to draw what a game asked the PS3's graphics chip (the
+[ps3recomp](https://github.com/sp00nznet/ps3recomp). It is built to draw what a game asks the PS3's graphics chip (the
 RSX) to draw, on Direct3D 12, Vulkan or Metal through SDL3's GPU API. It is the PS3 sibling of
 [BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer), which does the same for PSP recomps.
 
-> **Planning stage.** There is no code yet. [docs/plan.md](docs/plan.md) lists the gaps in ps3recomp's renderers that
-> this renderer is meant to close, how it is to be built, and the order of the work.
+> **Early stage: it cannot draw a game yet.** Step 1 of [docs/plan.md](docs/plan.md) is done. The renderer fills
+> render targets with a colour (a clear) and shows finished frames on screen. Drawing shapes, textures and the game's
+> shaders are later steps of the plan. The plan also lists the gaps in ps3recomp's renderers that this renderer is
+> meant to close.
 
 **No game data is in this repository.** The renderer only draws the commands a recompiled game sends it at run time.
 Its tests use no game files.
@@ -18,42 +20,75 @@ ps3recomp keeps the work that happens before the graphics chip:
 - the walk of the game's RSX command buffer (the FIFO);
 - the labels and semaphores the game waits on.
 
-The renderer receives every RSX method (one FIFO command: a method number and its argument) that this walk decodes,
-and handles the rest:
+The renderer receives every RSX method (one FIFO command: a method number and its argument) that this walk decodes.
+It is meant to handle the rest:
 - render targets, and keeping them in step with the PS3's memory;
 - textures;
 - the game's own vertex and fragment programs, translated into shaders for the host GPU;
 - occlusion queries;
 - presenting the frame.
 
-This repository holds a small set of patches for ps3recomp. They add a hook table that passes the renderer those
-methods. A port (a game's recomp project) applies the patches and selects this renderer in its `main.cpp`. Ports
-that don't select the renderer keep ps3recomp unchanged.
+So far it handles colour clears and presenting the frame. The rest comes in later steps.
+
+This repository holds two patches for ps3recomp, in [patches/](patches/README.md):
+- the first adds a hook table (`rsx_raw_hooks`) that passes the renderer those methods;
+- the second adds the CMake option `PS3RECOMP_RSX_BAISER`, which selects this renderer.
+
+A port (a game's recomp project) applies both patches and turns the option on when it builds ps3recomp. Ports that
+leave the option off keep ps3recomp's own renderer. For now the option works on Windows only. Linux and macOS
+come with ps3recomp's move from SDL2 to SDL3.
 
 The renderer is to be offered to [PSRecomp-AutoToolkits](https://github.com/Vorlain/PSRecomp-AutoToolkits), whose
 PS3 toolkit builds on ps3recomp.
 
+## Building
+
+You need CMake 3.20 or newer, a C compiler, Git and an internet connection. On the first build, CMake downloads SDL3,
+and stb for the tests. From the repository folder, run:
+
+```sh
+cmake -S . -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release
+```
+
+The last command runs the tests. The build is tested on Windows only: with Visual Studio on Direct3D 12 and on
+Vulkan, and with `clang-cl` and Ninja. Metal, Linux and macOS are not tested yet.
+
+[docs/building.md](docs/building.md) covers the rest: how to pick Direct3D 12 or Vulkan, how to build with a patched
+ps3recomp, what each test checks, and how to record and replay captures.
+
 ## Testing
 
-The renderer is built and tested without any game first:
-- recorded RSX command streams, replayed by a small host program;
-- ps3recomp's synthetic test scenes;
-- new synthetic scenes written with PSL1GHT's command writers.
+The renderer is tested without any game:
+- **Synthetic scenes.** [tests/scenes.c](tests/scenes.c) writes short, hand-made RSX command streams: clears limited
+  to a rectangle, two display buffers, several render targets at once, antialiased surfaces, and bad sizes the
+  renderer must refuse. The reference image for each scene is worked out from the scene's own numbers, not drawn by
+  the renderer.
+- **Captures and `brr_replay`.** A capture file records everything the renderer receives. `brr_replay` draws a
+  capture again and compares the frame with a reference image.
+- **ps3recomp's test harness.** With the patches applied, ps3recomp's own default clear scene runs through
+  ps3recomp, the hook table and this renderer, and must come out right.
 
-Each test compares the frame with a stored reference image.
+Later steps add two more kinds of test:
+- new synthetic scenes written with PSL1GHT's command writers;
+- [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus), a recomp of Killzone 2, as the first game. Its
+  frames are to be compared with ps3recomp's live-draw renderer and with RPCS3. Neither reference is pixel-exact, so
+  that comparison looks for large differences. The game files come from the tester's own copy of the game. None are
+  in this repository, and the tests in it never need them.
 
-[Project Pyrrhus](https://github.com/undecuple/project-pyrrhus), a recomp of Killzone 2, comes after that, as the
-first game. Its frames are compared with ps3recomp's live-draw renderer and with RPCS3. Neither reference is
-pixel-exact, so that comparison looks for large differences. The game files come from the tester's own copy of the
-game. None are in this repository, and the tests in it never need them.
+A capture recorded from a game holds game data. Do not add one to this repository.
 
 ## Licence and credits
 
 BaiserRSXRenderer is under the [Mozilla Public License 2.0](LICENSE).
 
 - [ps3recomp](https://github.com/sp00nznet/ps3recomp) (MIT), by sp00nznet and its contributors: the runtime the
-  renderer plugs into.
+  renderer plugs into. The renderer's RSX register file (`rsx_dispatch.c` and `rsx_dispatch.h`) is copied from it,
+  in [third_party/ps3recomp](third_party/ps3recomp/README.md).
 - [SDL3](https://github.com/libsdl-org/SDL) (zlib): the GPU API, window and input.
+- [stb](https://github.com/nothings/stb) (public domain or MIT): reads and writes the tests' PNG images. CMake
+  downloads it for the tests only.
 - [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) (MIT), a recomp of Killzone 2: its patches to
   ps3recomp showed how to do occlusion queries, write-back of only the render targets the SPUs read, and pipelines
   loaded at start-up. Code comments name the patch behind each idea that is reused.

@@ -1,7 +1,7 @@
 # Plan
 
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
-order. There is no code yet.
+order. Step 1 (the skeleton) is done; see [building.md](building.md) for how to build and test it.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
 References under `port/` are to [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) at `1b95f51`.
@@ -210,11 +210,8 @@ the render targets' contents at the start of the frame.
 
 ## Order of the work
 
-1. **Skeleton.**
-   - The library, the SDL3 device, the window and present.
-   - The hook-table patch, clears and flips.
-   - The replay host and the golden-image runner.
-   - ps3recomp's host scenes running on Windows.
+1. **Skeleton (done).** Renderer library on SDL3's GPU API, hook-table patches, colour clears, flips and present,
+   captures, `brr_replay`, synthetic golden-image tests, and ps3recomp's host clear scene on Windows.
 2. **Render targets and memory.**
    - Targets tracked by memory range, in their own formats.
    - Write-back and loading driven by the page-write tracking.
@@ -264,3 +261,8 @@ behind each reused idea. Any code copied from it goes in its own file with its M
 
 Tables copied from Mesa's nv30 driver (MIT) go in their own files, with the MIT notice and the Mesa commit they came
 from. RPCS3 (GPL-2.0) is read for design only; none of its code is copied.
+
+`rsx_dispatch.c` and `rsx_dispatch.h` are vendored from ps3recomp at `e85647a` (MIT) in
+[third_party/ps3recomp/](../third_party/ps3recomp/) with its [LICENSE](../third_party/ps3recomp/LICENSE). CMake
+fetches [stb](https://github.com/nothings/stb) (`stb_image.h` and `stb_image_write.h`, public domain or MIT) only when
+`BRR_BUILD_TESTS` is `ON`, for PNG reading and writing in `brr_replay` and `brr_scenes`.
