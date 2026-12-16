@@ -8,3 +8,16 @@
 !CHANGELOG.md
 !docs/
 !docs/**
+!CMakeLists.txt
+!include/
+!include/**
+!src/
+!src/**
+!tools/
+!tools/**
+!tests/
+!tests/**
+!third_party/
+!third_party/**
+!patches/
+!patches/**
