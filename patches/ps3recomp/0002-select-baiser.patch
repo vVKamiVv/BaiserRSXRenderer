@@ -1,0 +1,156 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f0a6fcb..800b0aa 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -82,6 +82,10 @@ endif()
+ # It loads libvulkan at run time, so building needs only the Vulkan headers --
+ # no target-architecture libvulkan, which keeps cross-compiling simple.
+ option(PS3RECOMP_RSX_VULKAN "Build the Vulkan RSX backend (Linux; opt-in on Windows)" OFF)
++# BaiserRSXRenderer (MPL-2.0, SDL3 GPU): draws the raw method stream through rsx_raw_hooks.h. Its checkout is
++# PS3RECOMP_BAISER_DIR, unless the host project has already added it.
++option(PS3RECOMP_RSX_BAISER "Draw with BaiserRSXRenderer" OFF)
++set(PS3RECOMP_BAISER_DIR "" CACHE PATH "BaiserRSXRenderer checkout, for PS3RECOMP_RSX_BAISER")
+ list(FILTER HLE_SOURCES EXCLUDE REGEX "rsx_vulkan_backend\\.c$")
+ if(PS3RECOMP_RSX_VULKAN)
+     # Windows: a Win32 window and vulkan-1.dll loaded at run time. The D3D12
+@@ -229,6 +233,19 @@ if(APPLE)
+     message(STATUS "  Metal:        RSX backend enabled (rsx_metal_backend.m)")
+ endif()
+ 
++if(PS3RECOMP_RSX_BAISER)
++    if(NOT TARGET baiser_rsx)
++        if(NOT PS3RECOMP_BAISER_DIR)
++            message(FATAL_ERROR "PS3RECOMP_RSX_BAISER needs -DPS3RECOMP_BAISER_DIR=<BaiserRSXRenderer checkout>")
++        endif()
++        set(BRR_BUILD_TESTS OFF CACHE BOOL "" FORCE)
++        add_subdirectory("${PS3RECOMP_BAISER_DIR}" baiser_rsx)
++    endif()
++    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_RSX_BAISER)
++    target_link_libraries(ps3recomp_runtime PUBLIC baiser_rsx_ps3recomp)
++    message(STATUS "  BaiserRSX:    renderer enabled (rsx_raw_hooks)")
++endif()
++
+ if(PS3RECOMP_RSX_VULKAN)
+     target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
+     # PUBLIC: ps3recomp_host selects its backend on this definition.
+@@ -746,7 +763,7 @@ endif()
+ # run. Builds on any POSIX host: it picks Metal on Apple and the null backend's
+ # headless software path everywhere else, so Linux -- which has no real backend
+ # yet -- can still run the whole guest command stream end to end in CI.
+-if(UNIX)
++if(UNIX OR PS3RECOMP_RSX_BAISER)
+     add_executable(ps3recomp_host
+         runtime/host/host_posix.c
+         runtime/host/host_stubs.c
+diff --git a/runtime/host/host_posix.c b/runtime/host/host_posix.c
+index 56a14f7..5f5895f 100644
+--- a/runtime/host/host_posix.c
++++ b/runtime/host/host_posix.c
+@@ -28,7 +28,27 @@
+  * headless software path -- which is what lets this harness run on Linux,
+  * where no real backend exists yet. Both expose the same four entry points
+  * plus the same two test hooks, so the body below is backend-agnostic. */
+-#if defined(__APPLE__)
++#if defined(PS3RECOMP_RSX_BAISER)
++/* BaiserRSXRenderer (its src/ps3recomp_glue.c). It runs no guest programs yet. */
++#  include <stdint.h>
++int      brr_backend_init(uint32_t w, uint32_t h, const char* title);
++void     brr_backend_shutdown(void);
++int      brr_backend_pump_messages(void);
++void     brr_backend_present(void);
++uint32_t brr_backend_debug_color(void);
++uint32_t brr_backend_readback_center(void);
++uint32_t brr_backend_guest_draws(void);
++#  define HOST_BACKEND_NAME     "BaiserRSXRenderer"
++#  define HOST_BACKEND_GUEST_SHADERS 0
++#  define host_backend_init     brr_backend_init
++#  define host_backend_shutdown brr_backend_shutdown
++#  define host_backend_pump     brr_backend_pump_messages
++#  define host_backend_present  brr_backend_present
++#  define host_backend_color    brr_backend_debug_color
++#  define host_backend_center   brr_backend_readback_center
++#  define host_backend_guest_draws brr_backend_guest_draws
++#  define HOST_BACKEND_DEPTH_BOUNDS 0
++#elif defined(__APPLE__)
+ #  include "rsx_metal_backend.h"
+ #  define HOST_BACKEND_NAME     "Metal"
+ #  define HOST_BACKEND_GUEST_SHADERS 1
+@@ -73,7 +93,11 @@
+ #include "../../libs/input/cellPad.h"
+ 
+ #include <ps3emu/guest_call.h>
+-#include <pthread.h>
++#if defined(_WIN32)
++#  include <windows.h>
++#else
++#  include <pthread.h>
++#endif
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1155,6 +1179,15 @@ static void submit_frame(int with_draw)
+      * themselves so the display's lands after the offscreen pass rather than
+      * in front of it. */
+     if (with_draw != 9 && with_draw != 10) {
++#if defined(PS3RECOMP_RSX_BAISER)
++        emit(NV4097_SET_SURFACE_FORMAT,          0x148u);   /* A8R8G8B8, Z24S8, linear */
++        emit(NV4097_SET_CONTEXT_DMA_COLOR_A,     CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
++        emit(NV4097_SET_SURFACE_COLOR_AOFFSET,   0u);       /* display buffer 0 */
++        emit(NV4097_SET_SURFACE_PITCH_A,         1280u * 4u);
++        emit(NV4097_SET_SURFACE_COLOR_TARGET,    CELL_GCM_SURFACE_TARGET_0);
++        emit(NV4097_SET_SURFACE_CLIP_HORIZONTAL, 1280u << 16);
++        emit(NV4097_SET_SURFACE_CLIP_VERTICAL,   720u << 16);
++#endif
+         emit(NV4097_SET_COLOR_CLEAR_VALUE, CLEAR_ARGB);
+         if (with_draw == 4 || with_draw == 12) {
+             /* CLEAR_SURFACE bits: 0x01 depth, 0x02 stencil, 0xF0 the four
+@@ -1350,8 +1383,12 @@ static int run_audio_pad_check(void)
+          * frame loop would. No controller is expected to be attached. */
+         for (int i = 0; i < 30; i++) {
+             cellPad_poll();
++#if defined(_WIN32)
++            Sleep(2);
++#else
+             struct timespec ts = { 0, 2 * 1000 * 1000 };
+             nanosleep(&ts, NULL);
++#endif
+         }
+ 
+         /* Port 0 is served with no device behind it, and what it reports
+diff --git a/runtime/host/host_stubs.c b/runtime/host/host_stubs.c
+index 98462f6..1bcc398 100644
+--- a/runtime/host/host_stubs.c
++++ b/runtime/host/host_stubs.c
+@@ -129,3 +129,11 @@ uint32_t g_spu_image_span = 0;
+ void ppu_dump_bctrl_ring(uint32_t a, const char* tag) { (void)a; (void)tag; }
+ uint32_t ps3_spu_image_source_ea(uint32_t img_ea) { return img_ea; }
+ 
++
++#if defined(_WIN32)
++/* lv2_register.c - the Windows-only import backtrace names guest functions from the lifted game's function table
++ * (func_entry in the generated ppu_recomp.h). A host with no game has an empty one. */
++struct host_fentry { uint64_t addr; void* func; const char* name; };
++const struct host_fentry function_table[1] = {{0, 0, 0}};
++const uint64_t function_table_count = 0;
++#endif
+diff --git a/templates/project/main.cpp b/templates/project/main.cpp
+index 6d30a6a..ddb45d0 100644
+--- a/templates/project/main.cpp
++++ b/templates/project/main.cpp
+@@ -124,7 +124,15 @@ unsigned cellGcm_flip_request_count(void);
+  * path anywhere else -- the same selection runtime/host/host_posix.c and the
+  * toolkit's boot harness make. All three expose the same three entry points,
+  * so the frame clock below is backend-agnostic. */
+-#if defined(_WIN32)
++#if defined(PS3RECOMP_RSX_BAISER)
++extern "C" int  brr_backend_init(uint32_t w, uint32_t h, const char* title);
++extern "C" void brr_backend_present(void);
++extern "C" int  brr_backend_pump_messages(void);
++#  define rsx_backend_init    brr_backend_init
++#  define rsx_backend_present brr_backend_present
++#  define rsx_backend_pump    brr_backend_pump_messages
++#  define RSX_BACKEND_NAME    "BaiserRSXRenderer"
++#elif defined(_WIN32)
+ extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
+ extern "C" void rsx_d3d12_backend_present(void);
+ extern "C" int  rsx_d3d12_backend_pump_messages(void);

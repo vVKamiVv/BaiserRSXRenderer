@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: MPL-2.0
+cmake_minimum_required(VERSION 3.20)
+project(BaiserRSXRenderer VERSION 0.1.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+include(FetchContent)
+# Pinned to commits (tags can move); the tag each carries is named beside it.
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+                          GIT_TAG 4efb4a0d95e8187a77f2574d197e6843e483c5bf)   # release-3.4.22
+FetchContent_MakeAvailable(SDL3)
+
+function(brr_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /utf-8)
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+    endif()
+endfunction()
+
+# The register file, vendored from ps3recomp (MIT): built as it is, with its own warning level.
+add_library(brr_rsx_dispatch STATIC third_party/ps3recomp/rsx_dispatch.c)
+target_include_directories(brr_rsx_dispatch PUBLIC third_party/ps3recomp)
+if(MSVC)
+    target_compile_options(brr_rsx_dispatch PRIVATE /W3 /utf-8)
+    target_compile_definitions(brr_rsx_dispatch PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
+# The renderer. It needs nothing from ps3recomp at link time: everything arrives through the hook table and the
+# guest-memory callback, so the replay host and the tests build without ps3recomp.
+add_library(baiser_rsx STATIC src/brr.c src/capture.c)
+target_include_directories(baiser_rsx PUBLIC include)
+target_link_libraries(baiser_rsx PUBLIC SDL3::SDL3-static PRIVATE brr_rsx_dispatch)
+brr_warnings(baiser_rsx)
+
+# ps3recomp with this repository's patches/ps3recomp applied, built here with its host harness as a test. ps3recomp
+# builds only with clang-cl on Windows: configure with -T ClangCL (Visual Studio) or the clang-cl compilers.
+set(BRR_PS3RECOMP_DIR "" CACHE PATH "A patched ps3recomp checkout, to build and test with the renderer")
+if(BRR_PS3RECOMP_DIR)
+    enable_language(CXX)
+    set(PS3RECOMP_RSX_BAISER ON CACHE BOOL "" FORCE)
+    add_subdirectory("${BRR_PS3RECOMP_DIR}" ps3recomp)
+endif()
+
+# The ps3recomp backend entry points (src/ps3recomp_glue.c), whenever ps3recomp is part of the build: added by
+# BRR_PS3RECOMP_DIR above, or a port that added ps3recomp before this directory.
+if(TARGET ps3recomp_runtime)
+    add_library(baiser_rsx_ps3recomp STATIC src/ps3recomp_glue.c)
+    target_link_libraries(baiser_rsx_ps3recomp PUBLIC baiser_rsx ps3recomp_runtime)
+    brr_warnings(baiser_rsx_ps3recomp)
+endif()
+
+option(BRR_BUILD_TESTS "Build the replay host and the golden-image tests" ON)
+if(BRR_BUILD_TESTS)
+    # PNG reading and writing for the golden images (public domain or MIT).
+    FetchContent_Declare(stb GIT_REPOSITORY https://github.com/nothings/stb.git
+                             GIT_TAG 21866938dc8288aec83f31bb02e655a0d3847cd7)
+    FetchContent_MakeAvailable(stb)
+
+    add_executable(brr_replay tools/brr_replay.c tools/image.c)
+    target_include_directories(brr_replay PRIVATE "${stb_SOURCE_DIR}")
+    target_link_libraries(brr_replay PRIVATE baiser_rsx)
+    brr_warnings(brr_replay)
+
+    add_executable(brr_scenes tests/scenes.c tools/image.c)
+    target_include_directories(brr_scenes PRIVATE "${stb_SOURCE_DIR}" tools)
+    target_link_libraries(brr_scenes PRIVATE baiser_rsx)
+    brr_warnings(brr_scenes)
+
+    enable_testing()
+    set(_scene_dir "${CMAKE_CURRENT_BINARY_DIR}/scenes")
+    add_test(NAME make_scenes COMMAND brr_scenes "${_scene_dir}")
+    set_tests_properties(make_scenes PROPERTIES FIXTURES_SETUP scenes)
+    file(GLOB _goldens CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/*.png")
+    foreach(g ${_goldens})
+        get_filename_component(s "${g}" NAME_WE)
+        add_test(NAME scene_${s}
+                 COMMAND brr_replay "${_scene_dir}/${s}.brrc" --golden "${g}" --out "${_scene_dir}/${s}.png")
+        set_tests_properties(scene_${s} PROPERTIES FIXTURES_REQUIRED scenes)
+    endforeach()
+
+    # ps3recomp's own clear scene, through the walker, the hooks and the renderer.
+    if(TARGET ps3recomp_host)
+        add_test(NAME ps3recomp_host_clear COMMAND ps3recomp_host)
+        set_tests_properties(ps3recomp_host_clear PROPERTIES ENVIRONMENT "BRR_HEADLESS=1")
+    endif()
+    # The hook table the patch adds to ps3recomp must be this repository's, byte for byte.
+    if(BRR_PS3RECOMP_DIR)
+        add_test(NAME patch_hooks_header COMMAND "${CMAKE_COMMAND}" -E compare_files
+                 "${CMAKE_CURRENT_SOURCE_DIR}/include/brr/rsx_raw_hooks.h"
+                 "${BRR_PS3RECOMP_DIR}/libs/video/rsx_raw_hooks.h")
+    endif()
+endif()

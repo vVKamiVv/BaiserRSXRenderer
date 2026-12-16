@@ -1,0 +1,63 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+/*
+ * BaiserRSXRenderer: draws the RSX command stream that ps3recomp's FIFO walker hands it through rsx_raw_hooks, on
+ * Direct3D 12, Vulkan or Metal through SDL3's GPU API.
+ *
+ * All GPU work happens on one thread: the one that calls brr_create, the walker-thread hooks, brr_pump, brr_present
+ * and brr_read_frame. The `flip` and `display_buffer` hooks may come from other threads; a flip is queued and taken
+ * on the render thread at its next call.
+ */
+#ifndef BRR_H
+#define BRR_H
+
+#include <stdint.h>
+#include "brr/rsx_raw_hooks.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct brr brr;
+
+/* Guest memory: a pointer to `size` readable bytes at (location, offset), or NULL where none are mapped.
+ * location is RSX_RAW_LOCATION_LOCAL or RSX_RAW_LOCATION_MAIN; offset is an RSX offset in that location. */
+typedef const uint8_t* (*brr_guest_fn)(void* user, uint32_t location, uint32_t offset, uint32_t size);
+
+typedef struct brr_desc {
+    const char* title;   /* window title */
+    uint32_t width;      /* window size */
+    uint32_t height;
+    int headless;        /* no window: flips only fill the frame that brr_read_frame returns */
+    brr_guest_fn guest;  /* may be NULL: then nothing is read from guest memory */
+    void* guest_user;
+    /* Record every hook call and every guest-memory read to this file (brr/capture.h), or NULL. When NULL, the
+     * BRR_CAPTURE environment variable is used instead, if it is set. */
+    const char* capture_path;
+} brr_desc;
+
+/* NULL on failure, with the reason on stderr. */
+brr* brr_create(const brr_desc* desc);
+void brr_destroy(brr* r);
+
+/* The table to pass to ps3recomp's rsx_raw_hooks_set. It lives as long as `r`. */
+const rsx_raw_hooks* brr_hooks(brr* r);
+
+/* Window events. Returns -1 once the window was closed, else 0. */
+int brr_pump(brr* r);
+/* Show the frame of the last flip in the window, scaled to fit. Does nothing headless. */
+void brr_present(brr* r);
+
+/* The frame of the last flip as RGBA8 rows, `*w` x `*h`, alpha forced to 255 (the display ignores it). Free it with
+ * brr_free. Returns 0, or -1 when nothing has been flipped yet. */
+int brr_read_frame(brr* r, uint32_t* w, uint32_t* h, uint8_t** rgba);
+void brr_free(void* p);
+
+/* For tests: the A8R8G8B8 value of the last colour clear, and the number of flips taken. */
+uint32_t brr_last_clear_color(const brr* r);
+uint32_t brr_flip_count(const brr* r);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BRR_H */
