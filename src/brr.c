@@ -601,13 +601,20 @@ typedef struct span_rect {
 #define BRR_MAX_WRITE_RECTS 64u
 
 /* Rows of the rectangle that hold no pixels the GPU drew come from memory whole, so other writes to them since the
- * last look come too; drawn rows take only the written pixels. shortcut: in a drawn row, earlier writes by something
- * else elsewhere in it are taken as seen. */
-static void upload_written(brr* r, target* t, const span_rect* q)
+ * last look come too; drawn rows take only the written pixels. Each upload counts towards BRR_MAX_WRITE_RECTS; past
+ * it, the rest of the rectangle goes up as written in one upload. shortcut: in a drawn row, and in every row past the
+ * cap, earlier writes by something else elsewhere in the row are taken as seen. */
+static void upload_written(brr* r, target* t, span_rect* q)
 {
     const uint8_t* mem = target_mem(r, t, q->y0, q->y1 - q->y0, 1);
     if (!mem) return;
     for (uint32_t y = q->y0; y < q->y1;) {
+        q->uploads++;
+        if (q->uploads > BRR_MAX_WRITE_RECTS) {
+            upload_rect(r, t, mem + (size_t)(y - q->y0) * t->pitch + (size_t)q->x0 * t->fmt->bpp, q->x0, y, q->x1,
+                        q->y1);
+            break;
+        }
         const int drawn = t->rows[y].x1 != 0;
         uint32_t end = y + 1;
         while (end < q->y1 && (t->rows[end].x1 != 0) == drawn) end++;
@@ -638,10 +645,7 @@ static void written_bytes(brr* r, target* t, uint64_t lo, uint64_t hi, span_rect
             q->y1 = SDL_max(q->y1, y + 1);
             continue;
         }
-        if (q->x1) {
-            upload_written(r, t, q);
-            q->uploads++;
-        }
+        if (q->x1) upload_written(r, t, q);
         q->x0 = x0;
         q->x1 = x1;
         q->y0 = y;

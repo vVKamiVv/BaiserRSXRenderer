@@ -482,6 +482,27 @@ static void test_write_mixed_rows(void)
     brr_destroy(r);
 }
 
+/* A walker write over rows drawn and undrawn in turn, more of them than the renderer uploads one by one: every
+ * written pixel still reaches the target. */
+static void test_write_alternating_rows(void)
+{
+    const uint32_t off = 0x10000, w = 16, h = 400, pitch = 64;
+    uint8_t* m = g_mem[LOCAL] + off;
+    fill(m, pitch * h);
+    brr* r = make(0);
+    surface(r, 8, LOCAL, off, pitch, w, h);
+    for (uint32_t y = 0; y < h; y += 2) {
+        scissor(r, 8, y, 8, 1);
+        clear(r, 0xFF123456u);
+    }
+    fill(m, pitch * h);
+    cpu_wrote(r, LOCAL, off, pitch, 32, h);
+    const uint32_t first = frame_pixel(r, off, pitch, w, h, 3, 1), last = frame_pixel(r, off, pitch, w, h, 3, h - 2);
+    CHECK(first == mem_rgb(m + 1 * pitch + 12), "alternating rows: (3, 1) shows %06X", first);
+    CHECK(last == mem_rgb(m + (h - 2) * pitch + 12), "alternating rows: (3, %u) shows %06X", h - 2, last);
+    brr_destroy(r);
+}
+
 /* A target that grows keeps what the GPU drew; the new part comes from guest memory. */
 static void test_grow(void)
 {
@@ -533,6 +554,7 @@ int main(void)
     test_grow();
     test_flip_during_write();
     test_write_mixed_rows();
+    test_write_alternating_rows();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
