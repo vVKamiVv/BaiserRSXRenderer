@@ -586,8 +586,8 @@ typedef struct zfmt_case {
 
 /* A small depth target over random bytes, with a 2x2 clear for each value: depth and stencil in the top row of
  * blocks, depth only and stencil only below. Each clear's bits go back as they are, and the pixels no clear touched
- * stay. The values reach each encoding's ends: unorm 0 and 1, E4M12 with E = 0 and saturated, E8M16 1, 2 and the
- * largest below the host's limit. */
+ * stay. The values reach each encoding's ends: unorm 0 and 1, E4M12 with E = 0 and saturated, E8M16 below 2^-125,
+ * 1, 2, infinity and ZSTENCIL_CLEAR_VALUE's reset value 0xFFFFFF00. */
 static void test_depth_layouts(void)
 {
     static const zfmt_case cases[] = {
@@ -596,19 +596,13 @@ static void test_depth_layouts(void)
         {"Z24S8", 2, 0, 4,
          {0x00000000u, 0x000001FFu, 0x7FFFFF80u, 0x80000040u, 0xFFFFFE01u, 0xFFFFFFFFu, 0x6543215Au, 0x12345678u}},
         {"Z24S8 float", 2, 1, 4,
-         {0x00000000u, 0x02000011u, 0x7F000080u, 0x800000FFu, 0x7E000040u, 0x6543215Au, 0xFDFFFF22u, 0x3C123433u}},
+         {0x00000000u, 0x00001033u, 0x7F000080u, 0x800000FFu, 0xFE000122u, 0xFF000011u, 0xFFFFFF00u, 0x6543215Au}},
     };
     for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
         const zfmt_case* f = &cases[c];
         const uint32_t w = 16, h = 8, off = 0x20000, pitch = w * f->bpp + 16, span = pitch * h;
         uint8_t* m = g_mem[LOCAL] + off;
         fill(m, span);
-        if (f->fp && f->bpp == 4)
-            for (uint32_t i = 0; i + 4 <= span; i += 4) {
-                /* the depth bits the host holds exactly (surface.h, brr_depth_to_host) */
-                const uint32_t v = get_be(m + i, 4), d = 0x20000u + (v >> 8) % (0xFE0000u - 0x20000u);
-                put_be(m + i, (d << 8) | (v & 0xFFu), 4);
-            }
         uint8_t* expect = (uint8_t*)malloc(span);
         memcpy(expect, m, span);
         brr* r = make(0);
@@ -648,10 +642,7 @@ static void depth_round_trip(int fp, uint32_t bits)
     const uint32_t w = 256, h = 256, pitch = w * 4, off = 0;
     uint8_t* m = g_mem[MAIN] + off;
     for (uint32_t i = 0; i < w * h; i++) {
-        /* 24-bit float depth: from E8M16's smallest value that is normal on the host to the largest below 1 there */
-        const uint32_t d = fp ? 0x20000u + (uint32_t)(((uint64_t)i * 2654435761u) % (0xFE0000u - 0x20000u))
-                         : i < 4 ? ends[i]
-                                 : (i * 0x1001u + i * i) & 0xFFFFFFu;
+        const uint32_t d = i < 4 ? ends[i] : (uint32_t)((uint64_t)i * 2654435761u) & 0xFFFFFFu;
         put_be(m + i * 4, (d << 8) | ((i * 37u) & 0xFFu), 4);
     }
     uint8_t* expect = (uint8_t*)malloc(pitch * h);
@@ -676,6 +667,29 @@ static void test_depth_round_trip(void)
     depth_round_trip(0, ZC_S);
     depth_round_trip(1, ZC_S);
     depth_round_trip(0, ZC_Z);
+}
+
+/* A depth target that grows: what the GPU drew in the smaller one and a clear in the larger one both go back. */
+static void test_depth_grow(void)
+{
+    const uint32_t off = 0x50000, pitch = 32 * 4, span = pitch * 16;
+    uint8_t* m = g_mem[LOCAL] + off;
+    fill(m, span);
+    uint8_t* expect = (uint8_t*)malloc(span);
+    memcpy(expect, m, span);
+    brr* r = make(0);
+    zeta(r, 2, 0, LOCAL, off, pitch, 16, 8);
+    scissor(r, 0, 0, 4, 4);
+    zclear(r, 0x01020304u, ZC_Z | ZC_S);
+    zeta(r, 2, 0, LOCAL, off, pitch, 32, 16);
+    scissor(r, 20, 10, 4, 4);
+    zclear(r, 0x05060708u, ZC_Z | ZC_S);
+    label(r);
+    for (uint32_t y = 0; y < 4; y++) fill_value(expect + y * pitch, 4, 0x01020304u);
+    for (uint32_t y = 10; y < 14; y++) fill_value(expect + y * pitch + 20 * 4, 4, 0x05060708u);
+    check_mem("grown depth target", LOCAL, off, expect, span);
+    brr_destroy(r);
+    free(expect);
 }
 
 /* Depth memory used as a colour surface: the depth target goes back to memory and the colour target loads it, so
@@ -750,6 +764,7 @@ int main(void)
     test_write_alternating_rows();
     test_depth_layouts();
     test_depth_round_trip();
+    test_depth_grow();
     test_depth_alias();
     test_depth_game_writes();
     if (g_failures) {
