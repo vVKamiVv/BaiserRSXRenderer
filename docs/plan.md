@@ -1,8 +1,8 @@
 # Plan
 
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
-order. Step 1 (the skeleton) and the first part of step 2 are done; see [building.md](building.md) for how to build
-and test them.
+order. Step 1 (the skeleton) and the first two parts of step 2 (colour targets, then depth and stencil targets) are
+done; see [building.md](building.md) for how to build and test them.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
 References under `port/` are to [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) at `1b95f51`.
@@ -92,12 +92,19 @@ missing feature is emulated with what SDL3's GPU API offers:
 | Point size on Direct3D 12 | Points are drawn as quads. |
 | Primitive restart | Strips are split on the CPU, or converted to lists. |
 | GPU copy between a buffer and a texture | A compute shader does the copy. |
+| Working copies of depth textures. On Vulkan, SDL3 copies a texture's depth and stencil to and from buffers together, which Vulkan forbids. On Direct3D 12, it copies depth only as whole subresources (here, whole textures), so it can't move a rectangle of a depth target to or from memory, or copy part of one depth texture into another | The renderer's own shaders (`src/shaders`). A clear draws the depth from a uniform and sets the stencil through the stencil reference. A load uploads host depth values and stencil bytes as two textures; one draw writes the depth and sets the stencil to 0, then one draw per stencil bit sets that bit through the stencil write mask. Write-back draws the depth as guest bits into an R32_UINT texture. It reads the stencil back one bit per draw: an EQUAL stencil test passes only where the bit is set, and additive blending adds the bit's value into an R8_UNORM texture. The renderer downloads both and packs them into guest words on the CPU. A depth target that grows is written back and made again from guest memory, at the larger width and the larger height of its old and new sizes. Tested on Direct3D 12 and Vulkan: in the `memory` test, 65536 Z24S8 depth values, every Z16 depth value and every stencil value come back exact; in a one-off run, all 2^24 Z24S8 depth values, unorm and float. |
 | The base vertex in the shader's vertex ID | The base vertex is passed in a uniform, and draws use a first vertex of 0. |
 | A pipeline cache | The renderer caches the translated shader bytecode, and creates the pipelines a game needs at start-up. |
 
 Every RSX surface and texture format has an SDL3 format on Direct3D 12 and Vulkan, with 2x and 4x MSAA. This was
 tested with one GPU vendor's drivers and with the two software devices below. D24S8 falls back to D32S8 where a
-driver lacks it. The RSX's 24-bit float depth is stored as D32 and converted on write-back (see "Hardware facts").
+driver lacks it. The RSX's float depth formats are held in 32-bit float depth textures, and a shader turns them
+back into guest bits on write-back (see "Hardware facts"). 16-bit float depth (E4M12) is held in D32_FLOAT as its
+exact value, which is always below 1. 24-bit float depth (E8M16) reaches values above 1 and infinity, but the host
+keeps depth only in the range 0 to 1. So D32_FLOAT_S8_UINT holds each guest value `d` as the float whose bits are
+`(d << 5) + 0x00800000`. These floats keep the guest values' order, are never denormal (a GPU may flush a denormal
+to 0), and are all below 2^-62, so all 2^24 values come back exact. Draws (step 3) will have to write depth in this
+form.
 
 **CI without a GPU.** The format checks, pipeline creation and the occlusion count all passed on two software
 devices, and the occlusion count was exact on both:
@@ -118,10 +125,10 @@ devices, and the occlusion count was exact on both:
     - targets in main memory are written back at each label or report write, where the PPU and SPUs can look;
     - targets in RSX local memory are written back when a known reader appears: a 2D transfer, an NV0039 copy, or a
       texture that samples the target in another format;
-    - small local colour targets, of at most 4096 pixels (64x64), are also written back at each label or report
-      write. They are copied in the same batch as the main-memory targets, and the label waits for that batch, as
-      every label waits for the GPU work before it. The inFAMOUS 2 port instead lets the copies reach memory about a
-      frame later; this renderer doesn't, so the game never reads a stale target.
+    - small local targets, colour or depth, of at most 4096 pixels (64x64), are also written back at each label or
+      report write. They are copied in the same batch as the main-memory targets, and the label waits for that
+      batch, as every label waits for the GPU work before it. The inFAMOUS 2 port instead lets the copies reach
+      memory about a frame later; this renderer doesn't, so the game never reads a stale target.
 
     The games checked so far follow this rule. In Killzone 2 and 3, inFAMOUS 2, Uncharted 2 (RPCS3 issue #19845) and
     MLB 16, the PPU and SPUs read a render target only after the RSX has put it in main memory. The RSX either draws
@@ -222,9 +229,10 @@ the render targets' contents at the start of the frame.
      - write-back of main-memory targets and small local targets at each label and report, and of any target before
        a CPU copy by ps3recomp's command-buffer walk (the walker) reads its memory;
      - the walker's CPU writes copied into the targets over them;
-     - labels and reports written only after the GPU work before them has finished.
+     - labels and reports written only after the GPU work before them has finished;
+     - depth and stencil targets (Z16 and Z24S8, each with float depth or not) and their clears, tracked by memory
+       range like colour targets, and moved between the GPU and the PS3's memory by the renderer's own shaders.
    - Left:
-     - depth and stencil targets;
      - swizzled targets;
      - G8B8, and clears of the two float formats;
      - the 2D engines and NV0039 on the GPU. Until then, the 2D engines stay CPU copies made by ps3recomp's walker,
@@ -248,7 +256,9 @@ test pinned to the current default, so a later hardware result changes one place
 
 | Fact | Default | Evidence |
 |---|---|---|
-| 24-bit float depth | E8M16 with bias 127: the fp32 bits shifted right by 7. Depth values above 1 are stored. A clear stores the clear value's bits unchanged. | The PS3 output of a depth-format test, posted on RPCS3 issue #19726. RPCS3 PR #19758 changed RPCS3 to match it. |
+| 24-bit float depth | E8M16 with bias 127: the fp32 bits shifted right by 7. Depth values above 1 are stored. A clear stores the clear value's bits unchanged. Coded in `brr_depth_to_host` (`src/surface.c`) and `src/shaders/pack.frag.hlsl`; pinned by `tests/memory.c`. | The PS3 output of a depth-format test, posted on RPCS3 issue #19726. RPCS3 PR #19758 changed RPCS3 to match it. |
+| Depth surfaces in guest memory | Each pixel is one big-endian word. Z16: a u16 of unorm16 depth. Z24S8: a u32 with unorm24 depth in bits 31-8 and stencil in bits 7-0. When bit 12 of CONTROL0 (0x03B0) is set, the depth is a float. Z16 then holds E4M12: no sign bit, a 4-bit exponent E, a 12-bit mantissa M and bias 16, worth 2^(E-16)(1 + M/4096), or M * 2^-27 when E is 0. Depth of 1 or more is stored as 0xFFFF, the largest value, just below 1. Z24S8 then holds E8M16 (the row above) in bits 31-8, and the stencil stays in bits 7-0. Coded in `src/surface.c` (`brr_zeta_format`, `brr_depth_to_host`) and `src/shaders/pack.frag.hlsl`; pinned by `tests/memory.c`. | The layouts, both float encodings and E4M12's saturation (depth 1 and 2 both stored as 0xFFFF): the PS3 output of the depth-format test on RPCS3 issue #19726. CONTROL0's bit: RPCS3's `rpcs3/Emu/RSX/rsx_decode.h`, read for the fact only. |
+| Depth and stencil clear value | CLEAR_SURFACE writes ZSTENCIL_CLEAR_VALUE's bits as they are, in all four depth formats: the low 16 bits for Z16, and for Z24S8 bits 31-8 as depth and bits 7-0 as stencil. Depth and stencil are cleared together or alone, over the same area as a colour clear. Z16 has no stencil, so a stencil-only clear of Z16 does nothing. Coded in `zs_clear` (`src/brr.c`) and pinned by `tests/memory.c`. | The same PS3 output on RPCS3 issue #19726: a clear stores the clear value's bits raw in all four formats. |
 | Swizzle unit for texels wider than 4 bytes | 4-byte words, not whole texels. ps3recomp swizzles whole texels, which is wrong. | RPCS3 PR #18627 made this change and fixed three games. |
 | Tiled main memory | The tile address formula that matches the PS3 dump. RPCS3's formula and ps3recomp's `rsx_tile_address` both match it. The bank comes from bits 4-5 of the tile word. | The formula: a PS3 dump of tiled main memory at pitch 8192, banks 0-3 (RPCS3 PR #19785). The bank bits: RPCS3 PR #20071, which fixed a game. |
 | Colour surfaces in guest memory | Each pixel is one big-endian word: 16 bits for R5G6B5 and X1R5G5B5, 8 for B8, 32 for the other formats. The two float formats store one big-endian word per component (16-bit halves for W16Z16Y16X16, 32-bit floats for W32Z32Y32X32) in the order X, Y, Z, W. The X formats (X1R5G5B5, X8R8G8B8, X8B8G8R8) write their unused bits as 0 (Z variants) or 1 (O variants). G8B8: unknown (see "Open questions"). Coded in `src/surface.c`; `tests/memory.c` pins the 11 formats that have clears; the two float formats have no target until they have clears. | The byte swaps and channel order that RPCS3 applies to each surface format when it moves one to or from guest memory (`rpcs3/Emu/RSX/GL/GLRenderTargets.cpp`, `GLTexture.cpp`), and its comment "Prefix o = 1, z = 0". No PS3 test recorded. |

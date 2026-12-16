@@ -15,6 +15,9 @@ renderer through a callback table (`rsx_raw_hooks`).
   - **stb** (`https://github.com/nothings/stb.git`), pinned to commit `21866938dc8288aec83f31bb02e655a0d3847cd7`
     (public domain or MIT), fetched only when `BRR_BUILD_TESTS` is `ON` (the default) for PNG reading and writing.
 
+Building needs no shader compiler: the renderer's own shaders are committed, already compiled, in
+`src/shaders/shaders.h` (see "Rebuilding the renderer's shaders").
+
 The build is tested on Windows with Visual Studio (MSVC) and with `clang-cl` + Ninja.
 
 ## Building and running the tests
@@ -67,6 +70,8 @@ Key terms used in the tests:
 - A **render target** is the GPU texture the renderer keeps for a surface the RSX draws into. The surface's bytes
   in guest memory are the target's **guest memory**. **Write-back** copies what the GPU drew into a target back into
   that memory.
+- A **depth target** is the render target for the RSX's depth and stencil surface, which the RSX's registers call
+  the **zeta surface**.
 - The **walker** is `ps3recomp`'s FIFO walker: the thread that reads the game's RSX commands and calls the
   renderer's hooks. It also does some copies in guest memory on the CPU (a **walker CPU copy**) and tells the
   renderer before it reads and after it writes.
@@ -118,7 +123,24 @@ The standalone test suite runs twelve CTest cases (each `scene_*` test writes it
     copy's pixels;
   - a display buffer over an `A8B8G8R8` target, and one taller than the target at its offset, are read from guest
     memory;
-  - a surface whose memory spans exactly 4 GB never asks for 0 bytes of guest memory.
+  - a surface whose memory spans exactly 4 GB never asks for 0 bytes of guest memory;
+  - each of the four depth formats (see "Depth formats") is cleared over random bytes with eight values, each in
+    its own 2x2 block, in three rows of blocks: depth and stencil together, depth only, and stencil only. The
+    values include each encoding's extremes: unorm 0 and 1; E4M12 with `E` = 0, and its largest value; E8M16 below
+    2^-125, 1, 2, just above 2^127, infinity, and `ZSTENCIL_CLEAR_VALUE`'s reset value `0xFFFFFF00`. At a label,
+    guest memory holds each clear's bits as they are, and the bytes no clear touched are unchanged, so a stencil-only
+    clear of `Z16` writes nothing;
+  - 65536 different `Z24S8` depth values, unorm and float, and every stencil value are loaded from main memory and
+    come back unchanged at a label: a stencil-only clear sends the loaded depth back, and a depth-only clear sends
+    the loaded stencil back;
+  - every 16-bit depth value, in a `Z16` target (unorm, then float), is loaded from main memory and comes back
+    unchanged at a label. Each row holds 256 of them between its first and its last pixel. Two clears cover those
+    two pixels in every row, so the whole row goes back, the loaded values included;
+  - when a depth target grows, both what the GPU drew into the smaller target and a clear into the larger one
+    reach guest memory;
+  - an `A8R8G8B8` surface at a depth target's offset first writes the depth target back;
+  - a write into a depth target's memory, by the game (found by hashing) or by a walker CPU copy, reaches the target:
+    a later stencil-only clear writes the new depth bits back.
 - **`capture_bad_record`**: a crafted capture whose `BRR_REC_MEMORY` byte count (`0xFFFFFFFD`) wraps to 0 when rounded
   up in 32 bits; `brr_replay` must reject it with `"is cut short"`.
 
@@ -136,6 +158,34 @@ brr_scenes <out-dir> --golden tests/golden
 
 `<out-dir>` receives the generated `.brrc` capture files (for example, `build/scenes`). CMake automatically discovers
 new `.png` files placed in `tests/golden/`.
+
+## Rebuilding the renderer's shaders
+
+The renderer's own shaders, `src/shaders/*.hlsl`, move depth and stencil between depth targets and guest memory
+(see "Depth formats"). They are compiled ahead of time: `tools/build_shaders.py` compiles each one to DXIL (for
+Direct3D 12) and SPIR-V (for Vulkan) and writes both as byte arrays into `src/shaders/shaders.h`. The header is
+committed, so building the renderer needs no shader compiler. After changing or adding a shader, run the script
+from the repository root and commit the new header with the shader:
+
+```sh
+python tools/build_shaders.py
+```
+
+The script takes the shader stage from the file name (`<name>.vert.hlsl` or `<name>.frag.hlsl`), and the entry
+point is always `main`. The header names the arrays `brr_sh_<name>_dxil` and `brr_sh_<name>_spv`.
+
+The script needs Python 3.10 or newer and two tools:
+
+- **DXC** makes the DXIL, with shader models `vs_6_0` and `ps_6_0`. The `dxc.exe` in the Windows SDK is enough.
+- **glslang** (`glslangValidator`) makes the SPIR-V from the same HLSL. The script passes it
+  `--auto-sampled-textures`, so the glslang version must have that option.
+
+By default the script runs `dxc` and `glslangValidator` from `PATH`. To run other commands, set the `DXC` and
+`GLSLANG` environment variables. The script splits each value like a shell command line, so write Windows paths
+with forward slashes and put quotes around a path with spaces. `GLSLANG="wsl glslangValidator"` runs glslang in
+WSL; this works because the script passes paths relative to the repository root. The intermediate `.dxil` and
+`.spv` files go to `build/shaders/`. If a tool fails, the script prints the command and the tool's output and
+stops.
 
 ## Replaying captures with `brr_replay`
 
@@ -275,22 +325,25 @@ starts.
   from the last look. The result is the same, but each check costs a read of the whole target, and a capture records
   all of that memory at each check (see "Recording and inspecting capture files").
 
-## Current status (step 1 and the first part of step 2)
+## Current status (step 1 and the first two parts of step 2)
 
-Step 1 ("Skeleton" in [docs/plan.md](plan.md)) and the first part of step 2 ("Render targets and memory")
-implement the following.
+Step 1 ("Skeleton" in [docs/plan.md](plan.md)) and the first two parts of step 2 ("Render targets and memory":
+colour targets, then depth and stencil targets) implement the following.
 
 - Colour clears (`CLEAR_SURFACE` with all four RGBA channels enabled), clipped to the intersection of the scissor
   rectangle and the surface clip.
+- Depth and stencil clears (bit 0 and bit 1 of `CLEAR_SURFACE`'s argument, together or alone) into the zeta
+  surface, over the same area as colour clears (see "Depth formats").
 - Up to four colour targets per clear (multiple render targets, MRT).
 - Antialiased surfaces held at sample resolution, with pixel-space scissor coordinates scaled to sample resolution.
-- Up to 64 colour targets, each up to `8192x8192`, each held in a texture format that matches its RSX format (see
-  "Colour formats"). Only a colour clear creates a target.
+- Up to 64 render targets in all, colour and depth, each up to `8192x8192`, each held in an SDL3 texture format
+  chosen for its RSX format (see "Colour formats" and "Depth formats"). Only a clear creates a target.
 - Flips and present for up to 8 display buffers, each up to `4096x4096` (see "Display buffers").
 
 ### Render targets and guest memory
 
-A target is identified by its location (local or main memory) and its offset.
+A target is identified by its location (local or main memory) and its offset. The rules below apply to colour and
+depth targets alike, except where a rule says otherwise.
 
 - **Loading.** A new target is loaded from its guest memory, or cleared to 0 where that memory is not mapped.
 - **Checks.** Before a clear into a target, or a flip that shows it straight from the GPU, the renderer reloads the
@@ -315,7 +368,16 @@ A target is identified by its location (local or main memory) and its offset.
   or a surface that overlaps another target's memory, the renderer writes those targets back and drops them. The
   new surface is then loaded from guest memory, so it sees what the GPU drew into the old targets.
 - **Growing.** When a clear names a wider or taller surface at a target's offset with the same format and pitch,
-  the target grows. It keeps what the GPU drew, and the new part is loaded from guest memory.
+  the target grows. It keeps what the GPU drew, and the new part is loaded from guest memory. A depth target can't
+  grow that way, because SDL3 on Direct3D 12 can't copy part of one depth texture into another. Instead, the
+  renderer writes it back, drops it, and makes a new one from guest memory, at the larger width and the larger
+  height of the old and new sizes.
+- **GPU memory.** SDL3 frees a released texture or transfer buffer only when the command buffer that uses it
+  finishes. The renderer releases them often: each load from guest memory creates a transfer buffer (and, for a
+  depth target, two textures) and releases them at once, write-back releases the textures it packs depth into, and
+  a target that is dropped or grows releases its old texture. The renderer adds up these bytes for the open command
+  buffer and submits it once they pass 256 MB (`BRR_CMD_BUDGET` in `src/brr.c`), so a long run of loads, or of
+  targets made and dropped, can't use up GPU memory.
 
 Known limits:
 
@@ -361,12 +423,86 @@ A clear writes the bits of `COLOR_CLEAR_VALUE` as one pixel of the surface's for
 format, the low 8 bits for `B8`, and all 32 bits for a 32-bit format (as a 32-bit float for `F_X32`). Since only a
 clear creates a target, no target of the two float formats exists yet.
 
+### Depth formats
+
+Four registers set the zeta surface: `DMA_ZETA` (`0x0198`) gives its location, `SURFACE_ZETA_OFFSET` (`0x0214`) its
+offset, `SURFACE_PITCH_Z` (`0x022C`) its pitch, and the depth field of `SURFACE_FORMAT` (`0x0208`, bits 5-7) its
+format. When bit 12 of `CONTROL0` (`0x03B0`) is set, the depth is a float. A depth target is sized like a colour
+target: it reaches the right and bottom edges of the surface clip. When the depth field is neither 1 nor 2, there
+is no depth surface, and the depth and stencil part of a clear does nothing.
+
+| RSX depth format | Depth field | Float depth | Guest word (big-endian) | SDL3 texture format |
+|---|---|---|---|---|
+| `Z16` | 1 | No | u16: unorm16 depth | `D16_UNORM` |
+| `Z16` | 1 | Yes | u16: E4M12 depth | `D32_FLOAT` |
+| `Z24S8` | 2 | No | u32: unorm24 depth in bits 31-8, stencil in bits 7-0 | `D24_UNORM_S8_UINT`, or `D32_FLOAT_S8_UINT` where the GPU lacks `D24_UNORM_S8_UINT` |
+| `Z24S8` | 2 | Yes | u32: E8M16 depth in bits 31-8, stencil in bits 7-0 | `D32_FLOAT_S8_UINT` |
+
+A depth target holds a guest word's stencil byte as its stencil, and the word's depth bits `d` as follows:
+
+- **Unorm depth** (unsigned normalised: `n` bits that stand for 0 to 1) as `d / (2^n - 1)`, with `n` = 16 for `Z16`
+  and 24 for `Z24S8`.
+- **E4M12** (16-bit float depth with no sign bit: a 4-bit exponent `E`, a 12-bit mantissa `M` and bias 16) as its
+  exact value, `2^(E-16) * (1 + M/4096)`, or `M * 2^-27` when `E` is 0. The largest value, `0xFFFF`, is just
+  below 1. Write-back stores depth of 1 or more as `0xFFFF`, as a PS3 does.
+- **E8M16** (24-bit float depth: the bits of a positive 32-bit float shifted right by 7, which leaves an 8-bit
+  exponent and 16 mantissa bits) as the float whose bits are `(d << 5) + 0x00800000`. E8M16 reaches values above 1
+  and infinity, but the host keeps depth only in the range 0 to 1, so the target can't hold the value itself. The
+  floats it holds instead keep the guest values' order, are never denormal (a GPU may flush a denormal to 0), and
+  are all below 2^-62. All 2^24 values therefore come back exact, including infinity. Draws (step 3) will have to
+  write depth in this form.
+
+A clear writes the bits of `ZSTENCIL_CLEAR_VALUE` as they are: the low 16 bits for `Z16`, and for `Z24S8` bits 31-8
+as depth and bits 7-0 as stencil. This holds for the float formats too. A clear of only the depth or only the
+stencil keeps the other. `Z16` has no stencil, so a stencil-only clear of `Z16` does nothing.
+
+SDL3's own copies between textures and transfer buffers (the buffers that carry data between the CPU and the GPU)
+don't work for depth textures. On Vulkan, SDL3 copies a texture's depth and stencil together, which Vulkan
+forbids. On Direct3D 12, it can copy depth only as whole subresources (here, whole textures), not the rectangles
+that loads and write-back move. So the renderer moves depth and stencil with its own shaders (see "Rebuilding the
+renderer's shaders"):
+
+- **Clear:** one draw over the clear's area writes the depth from a uniform and the stencil byte through the
+  stencil reference.
+- **Load:** the CPU turns each guest word into a host depth value and a stencil byte, and uploads them as an
+  `R32_FLOAT` texture and an `R8_UNORM` texture. One draw writes the depth into the target and sets the stencil
+  to 0. For `Z24S8`, eight more draws each set one stencil bit where the stencil byte has it, through the stencil
+  write mask.
+- **Write-back:** one draw turns the depth into guest bits in an `R32_UINT` texture (`src/shaders/pack.frag.hlsl`).
+  For `Z24S8`, eight more draws read the stencil back one bit each: an `EQUAL` stencil test passes only where the
+  bit is set, and additive blending adds the bit's value into an `R8_UNORM` texture. The renderer downloads both
+  textures and packs them into guest words on the CPU.
+
+The shaders are built only as DXIL (Direct3D 12) and SPIR-V (Vulkan). On a GPU backend that accepts neither, such
+as Metal, the first depth or stencil clear prints
+`[brr] depth targets need DXIL or SPIR-V shaders; depth and stencil clears are skipped` on `stderr`. From then on,
+the renderer skips the depth and stencil part of every clear; the colour part still runs.
+
+Known limits of depth targets:
+
+- In this step, the GPU writes depth only for clears and loads, and nothing on the GPU reads depth; draws come in
+  step 3.
+- Write-back sends back, in each row, the span from the first to the last pixel that clears drew. A `Z16` clear
+  replaces whole pixels, so a `Z16` value loaded from guest memory goes back only where it lies inside such a span
+  without being cleared: between two clears in one row, or where a walker CPU copy wrote into a cleared row. The
+  `memory` test checks the first case for every 16-bit value. In a `Z24S8` target, a clear of only the depth or
+  only the stencil writes the other half back as it was loaded; the `memory` test checks that path too.
+- Unorm depth comes back exact only if the GPU converts between float and unorm exactly for these values: from
+  float to unorm when a draw writes depth into a `D16_UNORM` or `D24_UNORM_S8_UINT` target, and back when
+  write-back reads it. On the one GPU tested, with Direct3D 12 and with Vulkan, a one-off run (not in the
+  repository) took all 2^24 `Z24S8` depth values, unorm and float, through the GPU and back exactly. The `memory`
+  test checks 65536 of these `Z24S8` values, and every `Z16` value. The software devices WARP and lavapipe (see
+  "CI without a GPU" in [docs/plan.md](plan.md)) have not run the `memory` test yet; the first CI runs on them are
+  to check it.
+- How a depth value that falls between two guest values is rounded matters only once draws write depth (step 3).
+  See the open question on 24-bit float depth in [docs/plan.md](plan.md).
+
 ### Not implemented yet
 
 - `G8B8` surfaces.
 - Clears of the two float formats (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`).
-- Swizzled render targets (surfaces stored in the RSX's swizzled layout rather than row by row).
-- Depth and stencil targets and clears.
+- Swizzled render targets (surfaces stored in the RSX's swizzled layout rather than row by row), colour or depth.
+- Depth targets on a GPU backend that accepts neither DXIL nor SPIR-V shaders, such as Metal (see "Depth formats").
 - Clears of only some colour channels.
 - Draws, textures, shaders and occlusion queries.
 - The 2D engines on the GPU. In `ps3recomp` they stay walker CPU copies, which reach the renderer through the
@@ -374,9 +510,14 @@ clear creates a target, no target of the two float formats exists yet.
 - NV0039 (a memory-to-memory copy) on the GPU. `ps3recomp`'s walker copies nothing for NV0039; it logs only the
   first methods it sees.
 
-The renderer prints a one-time warning on `stderr` the first time it skips each of these clears: depth or stencil
-(the colour part of the clear still runs), some colour channels only, `G8B8` or a float format (one shared warning),
-and swizzled targets.
+The renderer prints a one-time warning on `stderr` the first time it skips each of these clears:
+
+- a clear of only some colour channels;
+- a colour clear of `G8B8` or of one of the two float formats (one warning for both);
+- a clear of a swizzled surface.
+
+In the first two cases, the depth and stencil part of the clear still runs. A clear of a swizzled surface is skipped
+whole, depth and stencil included.
 
 In `ps3recomp`'s host harness (`ps3recomp_host`), only the default clear scene passes. Its draw modes (`--draw`,
 `--tex`, `--tex-io`, `--depth`, `--quads`) fail as expected because drawing is not implemented yet. Its other

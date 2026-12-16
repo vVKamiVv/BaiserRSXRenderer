@@ -48,3 +48,31 @@
     `src/ps3recomp_glue.c` fills them when ps3recomp's watch is on;
   - `brr_replay` takes each flip at its record in the capture, instead of at the next hook that takes queued flips;
   - tests: the `memory` test (`brr_memory_test`) and the golden scene `flip_then_write`.
+- Depth and stencil targets (second part of step 2 of the plan):
+  - the RSX's depth and stencil surface (the zeta surface) now has a render target, a depth target. Its location,
+    offset, pitch and format come from `DMA_ZETA`, `SURFACE_ZETA_OFFSET`, `SURFACE_PITCH_Z` and the depth field of
+    `SURFACE_FORMAT`; bit 12 of `CONTROL0` makes its depth a float. Depth targets follow the colour targets' memory
+    rules: they are loaded from guest memory, checked for writes by something else, and updated by walker writes.
+    They are written back before walker reads and at labels (in main memory, or local and at most 4096 pixels), and
+    written back and dropped when another surface uses their memory;
+  - texture formats: `Z16` is held as `D16_UNORM`, and `Z16` with float depth (E4M12) as `D32_FLOAT`. `Z24S8` is
+    held as `D24_UNORM_S8_UINT`, or as `D32_FLOAT_S8_UINT` where the GPU lacks `D24_UNORM_S8_UINT`. `Z24S8` with
+    float depth (E8M16) is held as `D32_FLOAT_S8_UINT` in a remapped form, so all 2^24 depth values come back exact,
+    including infinity and values above 1;
+  - `CLEAR_SURFACE`'s depth and stencil bits clear the zeta surface, together or alone, over the same area as a
+    colour clear. The clear writes the bits of `ZSTENCIL_CLEAR_VALUE` as they are. A clear of only some colour
+    channels is still skipped, but its depth and stencil part now runs;
+  - the renderer's first shaders (HLSL in `src/shaders`) move depth and stencil between depth targets and guest
+    memory. SDL3's own copies don't work for depth textures: on Vulkan it copies depth and stencil together, which
+    Vulkan forbids, and on Direct3D 12 it can copy depth only as whole textures. `tools/build_shaders.py` compiles
+    the shaders to DXIL and SPIR-V and writes them into `src/shaders/shaders.h`. The header is committed, so a build
+    needs no shader compiler. On a GPU that accepts neither format, such as Metal, depth and stencil clears are
+    skipped with a message on `stderr`;
+  - a depth target that grows is written back and dropped. The renderer then makes it again from guest memory, at
+    the larger width and the larger height of the old and new sizes;
+  - when the open command buffer holds more than 256 MB of released textures and transfer buffers (from loads,
+    depth write-back, and targets dropped or grown), the renderer submits it, so a long run of them can't use up GPU
+    memory;
+  - tests, in the `memory` test: each depth format's guest-memory layout after clears, 65536 `Z24S8` depth values,
+    every `Z16` depth value and every stencil value through the GPU and back, a depth target that grows, depth
+    memory reused as a colour surface, and game and walker writes into depth memory.
