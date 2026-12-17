@@ -205,6 +205,53 @@ static void scene_cpu_display(scene* s)
     flip(s, 0);
 }
 
+/* An NV0039 copy into rows 8-23 of the display buffer, which no target holds, recorded as the renderer records it: the
+ * whole display buffer was read earlier (black), then the copy's source and destination rows before it writes, then
+ * the methods. Replay makes the copy, and the display, read whole, shows it: replay memory keeps one copy of each
+ * byte, not one per record. The source rows are 16 bytes longer than the destination's and read from x = 2, so a copy
+ * that ignores the pitches or the offset shows the wrong colours. */
+static void scene_m2mf_display(scene* s)
+{
+    const uint32_t w = 64, h = 32, y0 = 8, rows = 16, in = 0x00100000u, pin = 272, out = 0x00200000u, pout = w * 4;
+    uint8_t* src = (uint8_t*)malloc((size_t)pin * rows);
+    uint8_t* black = (uint8_t*)calloc((size_t)pout * h, 1);
+    if (!src || !black) {
+        free(src);
+        free(black);
+        return;
+    }
+    expect_rect(s, 0, 0, w, h, 0xFF000000u);
+    for (uint32_t y = 0; y < rows; y++)
+        for (uint32_t x = 0; x < pin / 4; x++) {
+            const uint32_t argb = 0xFF000000u | ((x * 3u) << 16) | ((y * 7u) << 8) | 0x40u;
+            uint8_t* p = src + y * pin + x * 4;
+            p[0] = (uint8_t)(argb >> 24);
+            p[1] = (uint8_t)(argb >> 16);
+            p[2] = (uint8_t)(argb >> 8);
+            p[3] = (uint8_t)argb;
+            if (x >= 2 && x - 2 < w) expect_rect(s, x - 2, y0 + y, 1, 1, argb);
+        }
+    const uint32_t where_disp[2] = {0, out}, where_in[2] = {0, in}, where_out[2] = {0, out + y0 * pout};
+    brr_capture_write(s->c, BRR_REC_MEMORY, where_disp, 2, black, pout * h);
+    brr_capture_write(s->c, BRR_REC_MEMORY, where_in, 2, src, pin * rows);
+    brr_capture_write(s->c, BRR_REC_MEMORY, where_out, 2, black, pout * rows);
+    free(src);
+    free(black);
+    const uint32_t nv0039 = 1u << 13; /* libgcm's subchannel for NV0039 */
+    method(s, nv0039 | 0x0184, DMA_LOCAL);
+    method(s, nv0039 | 0x0188, DMA_LOCAL);
+    method(s, nv0039 | 0x030C, in + 8);
+    method(s, nv0039 | 0x0310, out + y0 * pout);
+    method(s, nv0039 | 0x0314, pin);
+    method(s, nv0039 | 0x0318, pout);
+    method(s, nv0039 | 0x031C, pout);
+    method(s, nv0039 | 0x0320, rows);
+    method(s, nv0039 | 0x0324, 0x101);
+    method(s, nv0039 | 0x0328, 0);
+    display(s, 0, out, pout, w, h);
+    flip(s, 0);
+}
+
 /* A display pitch so large that pitch * (rows - 1) wraps in 32 bits: the frame must come out black, not read past the
  * four bytes the capture holds. */
 static void scene_bad_pitch(scene* s)
@@ -251,6 +298,17 @@ static int write_bad_record(const char* path)
     return fclose(f) != 0 || bad;
 }
 
+/* A memory record past the end of RSX local memory, which replay must refuse rather than allocate memory up to it. */
+static int write_far_record(const char* path)
+{
+    const uint32_t words[] = {BRR_CAPTURE_MAGIC, BRR_CAPTURE_VERSION, BRR_REC_MEMORY, 2, 4,
+                              0,                 0xFFFFFFFCu,         0x11223344u};
+    FILE* f = fopen(path, "wb");
+    if (!f) return 1;
+    const int bad = fwrite(words, sizeof words, 1, f) != 1;
+    return fclose(f) != 0 || bad;
+}
+
 typedef struct scene_def {
     const char* name;
     void (*write)(scene*);
@@ -267,6 +325,7 @@ static const scene_def k_scenes[] = {
     {"cpu_display", scene_cpu_display, 64, 32},
     {"bad_pitch", scene_bad_pitch, 1, 3},
     {"flip_then_write", scene_flip_then_write, 64, 32},
+    {"m2mf_display", scene_m2mf_display, 64, 32},
 };
 
 int main(int argc, char** argv)
@@ -305,6 +364,8 @@ int main(int argc, char** argv)
     char bad[1024];
     snprintf(bad, sizeof bad, "%s/bad_record.brrc", out);
     if (write_bad_record(bad) != 0) rc = 1;
+    snprintf(bad, sizeof bad, "%s/far_record.brrc", out);
+    if (write_far_record(bad) != 0) rc = 1;
     printf("[scenes] %zu scene(s) written to %s\n", SDL_arraysize(k_scenes), out);
     return rc;
 }

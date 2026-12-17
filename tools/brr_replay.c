@@ -19,60 +19,51 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Guest memory rebuilt from the capture's BRR_REC_MEMORY records, oldest block first: lookups go newest first. */
-typedef struct block {
-    uint32_t location, offset, size;
-    uint8_t* data;
-} block;
-
+/* Guest memory rebuilt from the capture's BRR_REC_MEMORY records: one array per location, reaching the furthest byte
+ * recorded so far. A record and the renderer's own writes land in the same place, as in guest memory, so what the
+ * renderer writes is there for its next read. Bytes below the furthest recorded one that no record covered read as
+ * 0. */
 typedef struct memstore {
-    block* b;
-    size_t n, cap;
+    uint8_t* m[2];
+    uint64_t size[2]; /* the furthest byte recorded, plus 1 */
+    uint64_t cap[2];  /* bytes allocated */
 } memstore;
 
+/* RSX local memory is at most 256 MB, and main memory is reached through at most 512 MB of IO space. */
+static const uint64_t k_location_size[2] = {0x10000000ull, 0x20000000ull};
+
+/* 0, -1 for a record outside RSX memory, or -2 when memory runs out. */
 static int mem_put(memstore* m, uint32_t location, uint32_t offset, const uint8_t* bytes, uint32_t size)
 {
-    for (size_t i = 0; i < m->n; i++) {
-        block* b = &m->b[i];
-        if (b->location == location && b->offset == offset && b->size == size) {
-            /* The same block again: new bytes, and it becomes the newest, ahead of any overlapping block since. */
-            block same = *b;
-            memcpy(same.data, bytes, size);
-            memmove(b, b + 1, (m->n - i - 1) * sizeof *b);
-            m->b[m->n - 1] = same;
-            return 0;
-        }
+    if (location > RSX_RAW_LOCATION_MAIN) return -1;
+    if (!size) return 0;
+    const uint64_t end = (uint64_t)offset + size;
+    if (end > k_location_size[location]) return -1;
+    if (end > m->cap[location]) {
+        /* In whole MB, so memory that grows a little at a time is rarely reallocated. */
+        const uint64_t cap = (end + 0xFFFFFu) & ~0xFFFFFull;
+        uint8_t* p = (uint8_t*)realloc(m->m[location], (size_t)cap);
+        if (!p) return -2;
+        memset(p + m->cap[location], 0, (size_t)(cap - m->cap[location]));
+        m->m[location] = p;
+        m->cap[location] = cap;
     }
-    if (m->n == m->cap) {
-        const size_t cap = m->cap ? m->cap * 2 : 16;
-        block* nb = (block*)realloc(m->b, cap * sizeof *nb);
-        if (!nb) return -1;
-        m->b = nb;
-        m->cap = cap;
-    }
-    uint8_t* data = (uint8_t*)malloc(size ? size : 1);
-    if (!data) return -1;
-    memcpy(data, bytes, size);
-    m->b[m->n++] = (block){location, offset, size, data};
+    if (end > m->size[location]) m->size[location] = end;
+    memcpy(m->m[location] + offset, bytes, size);
     return 0;
 }
 
 static uint8_t* mem_get(void* user, uint32_t location, uint32_t offset, uint32_t size)
 {
     const memstore* m = (const memstore*)user;
-    if (!size) return NULL;
-    for (size_t i = m->n; i-- > 0;) {
-        block* b = &m->b[i];
-        if (b->location == location && offset >= b->offset && (uint64_t)offset - b->offset + size <= b->size)
-            return b->data + (offset - b->offset);
-    }
-    return NULL;
+    if (!size || location > RSX_RAW_LOCATION_MAIN || (uint64_t)offset + size > m->size[location]) return NULL;
+    return m->m[location] + offset;
 }
 
 static void mem_free(memstore* m)
 {
-    for (size_t i = 0; i < m->n; i++) free(m->b[i].data);
-    free(m->b);
+    free(m->m[0]);
+    free(m->m[1]);
     memset(m, 0, sizeof *m);
 }
 
@@ -142,7 +133,14 @@ static int replay(const char* path, int window, frame* out)
             break;
         case BRR_REC_DISPLAY_BUFFER: h->display_buffer(h->user, w[0], w[1], w[2], w[3], w[4], w[5]); break;
         case BRR_REC_MEMORY:
-            if (mem_put(&mem, w[0], w[1], rec.bytes, rec.nbytes) != 0) rc = 2;
+            {
+                const int put = mem_put(&mem, w[0], w[1], rec.bytes, rec.nbytes);
+                if (put) {
+                    fprintf(stderr, "[replay] a memory record of %u bytes at %X in location %u %s\n", rec.nbytes,
+                            w[1], w[0], put == -1 ? "is outside RSX memory" : "does not fit in this machine's memory");
+                    rc = 2;
+                }
+            }
             break;
         case BRR_REC_SYNC: h->sync(h->user, w[0], w[1]); break;
         case BRR_REC_REPORT: (void)h->report_value(h->user, w[0], w[1], w[2]); break;
