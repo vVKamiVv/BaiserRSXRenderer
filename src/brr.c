@@ -30,7 +30,7 @@
 #define BRR_SMALL_TARGET 4096u
 
 /* The engines a FIFO subchannel can drive, by the object bound to it with SET_OBJECT (method 0). */
-enum { OBJ_NONE, OBJ_NV4097, OBJ_NV0039, OBJ_NV3062, OBJ_NV309E, OBJ_NV308A, OBJ_NV3089 };
+enum { OBJ_NONE, OBJ_NV4097, OBJ_NV0039, OBJ_NV3062, OBJ_NV309E, OBJ_NV308A, OBJ_NV3089, OBJ_DRIVER };
 #define BRR_MAX_PAINT 8 /* one per host texture format surface.h uses */
 
 /* NV4097 registers read here that rsx_dispatch has no getter for. */
@@ -1055,6 +1055,7 @@ typedef struct span_rect {
     uint32_t x0, x1, y0, y1;
     uint32_t uploads; /* rectangles uploaded so far for one write */
     int read;         /* a swizzled target's rows are in `lin` for this write */
+    int look;         /* record the reads: what was written came from outside the renderer */
 } span_rect;
 
 /* A write whose runs make more rectangles than this goes up as their bounding rectangle, so one call can't make the
@@ -1070,10 +1071,11 @@ static void upload_written(brr* r, target* t, span_rect* q)
     /* A swizzled target's written pixels lie anywhere in its rows: all of them come out of memory at the write's
      * first rectangle, in one recorded read. */
     if (t->lin && !q->read) {
-        if (!target_mem(r, t, 0, t->height, 1)) return;
+        if (!target_mem(r, t, 0, t->height, q->look)) return;
         q->read = 1;
     }
-    const uint8_t* mem = t->lin ? t->lin + (size_t)q->y0 * row_bytes(t) : target_mem(r, t, q->y0, q->y1 - q->y0, 1);
+    const uint8_t* mem =
+        t->lin ? t->lin + (size_t)q->y0 * row_bytes(t) : target_mem(r, t, q->y0, q->y1 - q->y0, q->look);
     if (!mem) return;
     for (uint32_t y = q->y0; y < q->y1;) {
         q->uploads++;
@@ -1141,11 +1143,11 @@ static void written_bytes(brr* r, target* t, uint64_t lo, uint64_t hi, span_rect
 
 /* Guest memory the walker wrote, `rows` runs of `rbytes` bytes `pitch` apart, into target `t`: exactly the pixels
  * written, so what the GPU drew next to them stays. */
-static void wrote_into(brr* r, target* t, uint32_t offset, uint32_t pitch, uint32_t rbytes, uint32_t rows)
+static void wrote_into(brr* r, target* t, uint32_t offset, uint32_t pitch, uint32_t rbytes, uint32_t rows, int look)
 {
     if (!rbytes || !rows || t->pitch < row_bytes(t)) return;
     const uint64_t t0 = t->offset, t1 = t0 + target_span(t);
-    span_rect q = {0, 0, 0, 0, 0, 0};
+    span_rect q = {0, 0, 0, 0, 0, 0, look};
     if (pitch <= rbytes) {
         /* Runs that touch or overlap are one run. */
         const uint64_t lo = SDL_max((uint64_t)offset, t0), hi = SDL_min(offset + span_of(pitch, rbytes, rows), t1);
@@ -1408,7 +1410,7 @@ static void take_flips(brr* r)
  * (rpcs3/Emu/RSX/rsx_methods.cpp, read for facts only); PSL1GHT's librsx uses the same subchannels. A SET_OBJECT in
  * the FIFO binds another. */
 static const uint32_t libgcm_objects[8] = {0x31337000u, 0x31337303u, 0,           0x313371C3u,
-                                           0x31337A73u, 0x31337808u, 0x3137AF00u, 0};
+                                           0x31337A73u, 0x31337808u, 0x3137AF00u, 0xCAFEBABEu};
 
 static uint8_t object_of(uint32_t handle)
 {
@@ -1419,17 +1421,20 @@ static uint8_t object_of(uint32_t handle)
     case 0x31337A73u: return OBJ_NV309E;
     case 0x31337808u: return OBJ_NV308A;
     case 0x3137AF00u: return OBJ_NV3089;
+    case 0xCAFEBABEu: return OBJ_DRIVER; /* the driver methods, which the walker runs */
     default: return OBJ_NONE;
     }
 }
 
-/* The targets over guest memory that a CPU copy wrote, `rows` runs of `rbytes` bytes `pitch` apart, take the bytes. */
-static void into_targets(brr* r, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t rbytes, uint32_t rows)
+/* The targets over guest memory that a CPU copy wrote, `rows` runs of `rbytes` bytes `pitch` apart, take the bytes.
+ * `look` records the bytes they read for replay: not for the renderer's own copies, which replay makes again. */
+static void into_targets(brr* r, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t rbytes, uint32_t rows,
+                         int look)
 {
     const uint64_t size = span_of(pitch, rbytes, rows);
     for (uint32_t i = 0; i < r->ntargets; i++)
         if (overlaps(&r->targets[i], location, offset, size))
-            wrote_into(r, &r->targets[i], offset, pitch, rbytes, rows);
+            wrote_into(r, &r->targets[i], offset, pitch, rbytes, rows, look);
 }
 
 /* NV0039 (memory to memory), by method offset. Facts from RPCS3 (rpcs3/Emu/RSX/NV47/HW/nv0039.cpp) and PSL1GHT's
@@ -1484,27 +1489,31 @@ static void nv0039_copy(brr* r)
     if (!dma_location(g[NV0039_DMA_IN >> 2], &lin) || !dma_location(g[NV0039_DMA_OUT >> 2], &lout) || fin - 1u > 3u ||
         fout - 1u > 3u || (uint64_t)len * rows > BRR_MAX_COPY ||
         !run_bytes(g[NV0039_OFFSET_IN >> 2], pin, (len - 1u) * fin + 1u, rows, &in, &sin) ||
-        !run_bytes(g[NV0039_OFFSET_OUT >> 2], pout, (len - 1u) * fout + 1u, rows, &out, &sout)) {
+        !run_bytes(g[NV0039_OFFSET_OUT >> 2], pout, (len - 1u) * fout + 1u, rows, &out, &sout) ||
+        sin > BRR_MAX_COPY || sout > BRR_MAX_COPY) {
         warn_once(&bad, "an NV0039 copy with a DMA, format or size the renderer does not take is skipped");
         return;
     }
-    /* What the GPU drew on both sides goes back first: the targets over the destination then take whole pixels from
-     * guest memory, and a copy may write only some bytes of a pixel, or skip bytes. */
-    flush_range(r, lin, in, sin, 0, NULL);
-    flush_range(r, lout, out, sout, 0, NULL);
-    const uint8_t* s = guest_at(r, lin, in, (uint32_t)sin, 1);
-    uint8_t* d = guest_at(r, lout, out, (uint32_t)sout, 0);
-    if (!s || !d) {
+    if (!guest_at(r, lin, in, (uint32_t)sin, 0) || !guest_at(r, lout, out, (uint32_t)sout, 0)) {
         warn_once(&unmapped, "an NV0039 copy outside mapped guest memory is skipped");
         return;
     }
+    /* What the GPU drew on both sides goes back first: the targets over the destination then take whole pixels from
+     * guest memory, and a copy may write only some bytes of a pixel, or skip bytes. Both sides are recorded before the
+     * copy writes, so replay has them as they were; what the copy changes, replay makes again. */
+    flush_range(r, lin, in, sin, 0, NULL);
+    flush_range(r, lout, out, sout, 0, NULL);
+    const uint8_t* s = guest_at(r, lin, in, (uint32_t)sin, 1);
+    uint8_t* d = guest_at(r, lout, out, (uint32_t)sout, 1);
+    if (!s || !d) return;
+    /* A source and destination that overlap in the host's memory go through a copy of the source, as in RPCS3. */
+    const int overlap = (uintptr_t)s < (uintptr_t)d + sout && (uintptr_t)d < (uintptr_t)s + sin;
     s += g[NV0039_OFFSET_IN >> 2] - in;
     d += g[NV0039_OFFSET_OUT >> 2] - out;
-    /* A source and destination that overlap go through a copy of the source, as in RPCS3. */
     uint8_t* tmp = NULL;
     uint32_t step = fin;
     int64_t sp = pin;
-    if (lin == lout && in < out + sout && out < in + sin) {
+    if (overlap) {
         tmp = (uint8_t*)malloc((size_t)len * rows);
         if (!tmp) return;
         for (uint32_t y = 0; y < rows; y++)
@@ -1522,7 +1531,7 @@ static void nv0039_copy(brr* r)
     }
     free(tmp);
     const uint32_t ap = (uint32_t)(pout < 0 ? -(int64_t)pout : pout), rb = (len - 1u) * fout + 1u;
-    into_targets(r, lout, out, ap, rb, rows);
+    into_targets(r, lout, out, ap, rb, rows, 0);
 }
 
 /* ---- hooks --------------------------------------------------------------------------------------------------- */
@@ -1619,7 +1628,7 @@ static void hook_guest_wrote(void* user, uint32_t location, uint32_t offset, uin
 {
     brr* r = (brr*)user;
     /* The bytes are in memory already: the targets take them before a queued flip can look at either. */
-    into_targets(r, location, offset, pitch, rbytes, rows);
+    into_targets(r, location, offset, pitch, rbytes, rows, 1);
     const uint32_t w[5] = {location, offset, pitch, rbytes, rows};
     record(r, BRR_REC_GUEST_WROTE, w, 5, NULL, 0);
     take_flips(r);

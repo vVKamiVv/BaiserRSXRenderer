@@ -106,6 +106,10 @@ if(BRR_BUILD_TESTS)
     # A record whose size wraps in 32 bits must be refused, not read past the end of the file.
     add_test(NAME capture_bad_record COMMAND brr_replay "${_scene_dir}/bad_record.brrc")
     set_tests_properties(capture_bad_record PROPERTIES FIXTURES_REQUIRED scenes PASS_REGULAR_EXPRESSION "is cut short")
+    # A memory record past the end of RSX memory must be refused, not allocated up to.
+    add_test(NAME capture_far_record COMMAND brr_replay "${_scene_dir}/far_record.brrc")
+    set_tests_properties(capture_far_record PROPERTIES FIXTURES_REQUIRED scenes
+                         PASS_REGULAR_EXPRESSION "is outside RSX memory")
 
     # ps3recomp's own clear scene, through the walker, the hooks and the renderer.
     if(TARGET ps3recomp_host)

@@ -8,6 +8,7 @@
  * from each case's own numbers.
  */
 #include "brr/brr.h"
+#include "brr/capture.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -77,12 +78,15 @@ static int clean_since(void* user, uint32_t loc, uint32_t off, uint32_t size, ui
            !memcmp(g_watches[i].copy, g_mem[loc] + off, size);
 }
 
+static const char* g_capture; /* the capture file make() records to, or NULL */
+
 /* watch: 0 none, 1 a watch that says nothing was written, 2 one that says everything was, 3 one that compares. */
 static brr* make(int watch_mode)
 {
     brr_desc d;
     memset(&d, 0, sizeof d);
     d.headless = 1;
+    d.capture_path = g_capture;
     d.guest = guest;
     if (watch_mode) {
         d.watch = watch;
@@ -1019,12 +1023,14 @@ typedef struct copy_case {
 
 static uint8_t g_expect[2][MEM_SIZE];
 
-/* A copy's methods on subchannel `sub`, BUFFER_NOTIFY last. */
-static void m2mf(brr* r, uint32_t sub, const copy_case* c)
+/* A copy's methods on subchannel `sub`, BUFFER_NOTIFY last; without the DMAs when `dma` is 0. */
+static void m2mf_dma(brr* r, uint32_t sub, const copy_case* c, int dma)
 {
     const uint32_t b = sub << 13;
-    method(r, b | 0x0184, 0xFEED0000u | c->lin);
-    method(r, b | 0x0188, 0xFEED0000u | c->lout);
+    if (dma) {
+        method(r, b | 0x0184, 0xFEED0000u | c->lin);
+        method(r, b | 0x0188, 0xFEED0000u | c->lout);
+    }
     method(r, b | 0x030C, c->in);
     method(r, b | 0x0310, c->out);
     method(r, b | 0x0314, (uint32_t)c->pin);
@@ -1034,6 +1040,8 @@ static void m2mf(brr* r, uint32_t sub, const copy_case* c)
     method(r, b | 0x0324, c->fin | (c->fout << 8));
     method(r, b | 0x0328, 0);
 }
+
+static void m2mf(brr* r, uint32_t sub, const copy_case* c) { m2mf_dma(r, sub, c, 1); }
 
 /* The copy in g_expect: every source byte is read before any destination byte is written. */
 static void m2mf_expect(const copy_case* c)
@@ -1088,6 +1096,14 @@ static void test_nv0039_copies(void)
         check_all(cases[i].name);
         brr_destroy(r);
     }
+    /* With no DMA set, the reset values: main memory in, local memory out. */
+    static const copy_case reset = {"reset DMAs", MAIN, 0x3000, LOCAL, 0x3800, 64, 64, 40, 3, 1, 1};
+    fill_all();
+    m2mf_expect(&reset);
+    brr* r = make(0);
+    m2mf_dma(r, 1, &reset, 0);
+    check_all(reset.name);
+    brr_destroy(r);
 }
 
 /* Copies the renderer can't make leave memory as it is: a stride of 0 or 5, too much work, memory past what is
@@ -1102,6 +1118,11 @@ static void test_nv0039_refused(void)
         {"past mapped memory", LOCAL, MEM_SIZE - 16, MAIN, 0x8000, 64, 80, 48, 1, 1, 1},
         {"4 GB wrap", LOCAL, 0xFFFFFFF0u, MAIN, 0x8000, 64, 80, 48, 1, 1, 1},
         {"line length 0", LOCAL, 0x1000, MAIN, 0x8000, 64, 80, 0, 5, 1, 1},
+        {"line count 0", LOCAL, 0x1000, MAIN, 0x8000, 64, 80, 48, 0, 1, 1},
+        {"source below offset 0", LOCAL, 16, MAIN, 0x8000, -64, 80, 48, 2, 1, 1},
+        {"pitch INT32_MIN", LOCAL, 0x1000, MAIN, 0x8000, INT32_MIN, 80, 48, 2, 1, 1},
+        {"destination 4 GB wrap", LOCAL, 0x1000, MAIN, 0xFFFFFFF0u, 64, 80, 48, 1, 1, 1},
+        {"destination past mapped memory", LOCAL, 0x1000, MAIN, MEM_SIZE - 16, 64, 80, 48, 1, 1, 1},
     };
     for (uint32_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         fill_all();
@@ -1117,6 +1138,16 @@ static void test_nv0039_refused(void)
     method(r, (1u << 13) | 0x0184, 0x66604200u); /* a DMA object that is not memory */
     method(r, (1u << 13) | 0x0328, 0);
     check_all("unknown DMA");
+    brr_destroy(r);
+
+    /* Two bytes 65 MB apart: little work, but a range past 64 MB, refused before guest memory is asked for. */
+    static const copy_case far = {"source range over 64 MB", LOCAL, 0, MAIN, 0x8000, 0x04100000, 80, 1, 2, 1, 1};
+    fill_all();
+    r = make(0);
+    const int asks = g_guest_calls;
+    m2mf(r, 1, &far);
+    CHECK(g_guest_calls == asks, "%s: guest memory asked for", far.name);
+    check_all(far.name);
     brr_destroy(r);
 }
 
@@ -1171,9 +1202,15 @@ static void test_nv0039_targets(void)
     check_all(out.name);
     brr_destroy(r);
 
-    for (uint32_t fout = 1; fout <= 2; fout++) {
-        const copy_case in = {fout == 1 ? "into a target" : "into a target, every other byte",
-                              MAIN, 0x70000, LOCAL, off + 3 * pitch + 9, 64, (int32_t)pitch, 23, 4, 1, fout};
+    const int32_t p = (int32_t)pitch;
+    const copy_case ins[] = {
+        {"into a target", MAIN, 0x70000, LOCAL, off + 3 * pitch + 9, 64, p, 23, 4, 1, 1},
+        {"into a target, every other byte", MAIN, 0x70000, LOCAL, off + 3 * pitch + 9, 64, p, 23, 4, 1, 2},
+        {"into a target, lines upwards", MAIN, 0x70000, LOCAL, off + 6 * pitch + 9, 64, -p, 23, 4, 1, 1},
+        {"into a target, lines overlapping", MAIN, 0x70000, LOCAL, off + 3 * pitch + 9, 64, 16, 23, 4, 1, 1},
+    };
+    for (uint32_t i = 0; i < sizeof ins / sizeof ins[0]; i++) {
+        const copy_case in = ins[i];
         fill_all();
         fill_value(g_expect[LOCAL] + off, w * h, c);
         m2mf_expect(&in);
@@ -1192,6 +1229,48 @@ static void test_nv0039_targets(void)
         CHECK(got == want, "%s: the target shows %06X at (4, 3), expected %06X", in.name, got, want);
         brr_destroy(r);
     }
+}
+
+/* A capture records the bytes a call reads as they were before the call wrote anything: replay applies a call's
+ * records before it runs the call, so a record of bytes a copy already wrote would make replay copy them twice. Here
+ * the copy shifts two rows of a target by a pixel, inside the target. */
+static void test_nv0039_capture(void)
+{
+    const char* path = "brr_memory_test.brrc";
+    const uint32_t off = 0x40000, pitch = 256, notify = (1u << 13) | 0x0328, format = (1u << 13) | 0x0324;
+    const copy_case c = {"", LOCAL, off + pitch, LOCAL, off + pitch + 4, (int32_t)pitch, (int32_t)pitch, 240, 2, 1, 1};
+    fill_all();
+    g_capture = path;
+    brr* r = make(0);
+    g_capture = NULL;
+    surface(r, 8, LOCAL, off, pitch, 64, 16);
+    scissor(r, 0, 0, 16, 16); /* the rest of the target keeps its random bytes, so the shift changes them */
+    clear(r, 0xFF336699u);
+    label(r);
+    memcpy(g_expect, g_mem, sizeof g_expect);
+    m2mf(r, 1, &c);
+    CHECK(memcmp(g_mem, g_expect, sizeof g_mem) != 0, "the copy changed nothing, so the test proves nothing");
+    brr_destroy(r);
+
+    brr_capture_reader rd;
+    brr_capture_record rec;
+    int in_copy = 0, reads = 0, done = 0;
+    CHECK(brr_capture_read_open(&rd, path) == 0, "no capture at %s", path);
+    while (brr_capture_next(&rd, &rec) == 1) {
+        if (rec.type == BRR_REC_METHOD) {
+            done |= in_copy && rec.words[0] == notify;
+            in_copy = rec.words[0] == format;
+        } else if (in_copy && rec.type == BRR_REC_MEMORY) {
+            const uint32_t loc = rec.words[0], at = rec.words[1];
+            reads++;
+            CHECK(loc <= MAIN && (uint64_t)at + rec.nbytes <= MEM_SIZE &&
+                      !memcmp(rec.bytes, g_expect[loc] + at, rec.nbytes),
+                  "the copy recorded %u bytes at %X that are not memory as it was before the copy", rec.nbytes, at);
+        }
+    }
+    brr_capture_read_close(&rd);
+    remove(path);
+    CHECK(done && reads == 2, "the copy recorded %d reads, expected its source and destination", reads);
 }
 
 int main(void)
@@ -1225,6 +1304,7 @@ int main(void)
     test_nv0039_refused();
     test_nv0039_bindings();
     test_nv0039_targets();
+    test_nv0039_capture();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
