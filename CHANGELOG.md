@@ -112,3 +112,40 @@
     reused in turn as swizzled `32x4`, swizzled `32x8`, swizzled `32x4`, linear `32x4` (at 128-byte pitch, matching
     the packed row size) and swizzled `32x4` again; a flip over a swizzled target; and a game write to a pixel in a
     swizzled target later bracketed by two clears of that row, found by row hashing and with a page-write watch.
+- NV0039 memory-to-memory copies and FIFO subchannel bindings (fourth part of step 2 of the plan):
+  - FIFO subchannel bindings: the RSX FIFO has eight numbered subchannels (0-7), and each method encodes a 3-bit
+    subchannel number selecting which RSX engine receives it. `hook_method` tracks `SET_OBJECT` (method 0), which
+    binds a 32-bit object handle (an RSX engine identifier) to a subchannel, and routes later methods on that
+    subchannel to the bound engine. Until a `SET_OBJECT` arrives, the default bindings from `libgcm` (the PS3's
+    low-level RSX graphics library) apply: subchannel 0 is the 3D engine (`NV4097`, handle `0x31337000`), 1 is
+    `NV0039` (`0x31337303`), 2 is unbound, 3-6 are the 2D engines (`NV3062` `0x313371C3`, `NV309E` `0x31337A73`,
+    `NV308A` `0x31337808`, `NV3089` `0x3137AF00`), and 7 is the driver object (`0xCAFEBABE`, handled by the walker).
+    Binding an unknown object handle with `SET_OBJECT` prints a one-time warning on `stderr`, and methods on that
+    subchannel are ignored. Previously the renderer sent subchannels 0 and 1 to the 3D engine; it now follows
+    `SET_OBJECT` if a game binds `NV4097` to subchannel 1, and treats methods on subchannel 1 as `NV0039` otherwise;
+  - `NV0039` memory-to-memory copies: because `ps3recomp`'s FIFO walker only logs `NV0039` methods, the renderer runs
+    `NV0039` copies on the CPU. Writing `BUFFER_NOTIFY` (`0x0328`) copies `LINE_COUNT` lines of `LINE_LENGTH` bytes
+    from `OFFSET_IN` to `OFFSET_OUT`, stepping between lines by signed `PITCH_IN` and `PITCH_OUT` bytes. `FORMAT` bits
+    0-7 and 8-15 set the source and destination byte strides (1-4: one byte read every in-stride bytes, one written
+    every out-stride bytes). `DMA_IN` and `DMA_OUT` select the memory location with `0xFEED0000` (local) or
+    `0xFEED0001` (main), defaulting at start-up to main in and local out. Before copying, the renderer writes back
+    render targets overlapping the source or destination (including destination targets, because a copy can overwrite
+    part of a pixel or skip bytes); afterwards, targets overlapping the destination upload the copied bytes. When
+    source and destination overlap (checked on host pointers), the renderer reads the whole source into a temporary
+    buffer before writing. A `LINE_LENGTH` or `LINE_COUNT` of 0 does nothing. Invalid parameters (non-memory DMA
+    handle, stride outside 1-4, over 64 MB copied (`LINE_LENGTH * LINE_COUNT`), a source or destination byte span over
+    64 MB, or a span outside the 4 GB offset range) skip the copy with a one-time warning; unmapped guest memory skips
+    it with a separate one-time warning. `NV3062`, `NV309E`, `NV308A` and `NV3089` remain walker CPU copies;
+  - captures and replay: during a `.brrc` capture, an `NV0039` copy records its source and destination spans after
+    render-target write-back and before writing guest memory. It records nothing it writes, because `brr_replay`
+    performs the copy again during replay. `brr_replay` now keeps guest memory as one array per location (local and
+    main) up to the furthest recorded byte (unrecorded bytes below it read as 0), so recorded bytes and the renderer's
+    own writes share one buffer. `brr_replay` rejects records for unknown locations or past RSX memory (256 MB local,
+    512 MB of IO space for main memory);
+  - tests: the `memory` test adds `NV0039` copies between and within local and main memory (negative pitches, byte
+    strides 1-4, overlapping source and destination, destination pitch 0, overlapping destination lines, and default
+    DMA locations), checked against an independent model over both memories. It also tests refused copies, subchannel
+    rebinding and unknown handles, copies out of and into render targets (plain, every other byte, negative
+    destination pitch, and overlapping destination lines, checking that a flip shows copied pixels straight from the
+    GPU target while the page-write watch reports no writes), and `NV0039` capture records. Two new CTest cases check
+    replay: golden scene `m2mf_display` and `capture_far_record` (rejecting a capture record past RSX local memory).

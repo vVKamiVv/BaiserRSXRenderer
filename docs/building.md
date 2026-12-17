@@ -54,15 +54,16 @@ $env:SDL_GPU_DRIVER = "direct3d12"; ctest --test-dir build -C Release
 $env:SDL_GPU_DRIVER = "vulkan"; ctest --test-dir build -C Release
 ```
 
-The twelve standalone tests pass on both `direct3d12` and `vulkan` in an MSVC build. A `clang-cl` build with
-`ps3recomp` (below) runs fourteen tests: the twelve standalone tests and two `ps3recomp` tests. All fourteen pass on
+The fourteen standalone tests pass on both `direct3d12` and `vulkan` in an MSVC build. A `clang-cl` build with
+`ps3recomp` (below) runs sixteen tests: the fourteen standalone tests and two `ps3recomp` tests. All sixteen pass on
 `direct3d12`.
 
 ### What the tests check
 
 Key terms used in the tests:
 
-- A **capture** (`.brrc`) records the renderer's inputs so a frame can be drawn again without a game.
+- A **capture** (`.brrc`) records the renderer's inputs so **replay** (`brr_replay`) can draw a frame again without a
+  game.
 - A **golden image** is a stored reference PNG under `tests/golden/` that a test compares a rendered frame against.
 - A **display buffer** is a buffer in **guest memory** (the emulated PS3's main RAM or RSX local video memory)
   registered for presentation. A **flip** switches the active display buffer to become the visible frame.
@@ -80,12 +81,18 @@ Key terms used in the tests:
   renderer before it reads and after it writes.
 - A **label** is a value the RSX writes to guest memory when it reaches a point in its commands. The game reads it
   to know the GPU work before that point is done. In these tests, a label is a call to the renderer's `sync` hook.
+- A **subchannel** is one of eight numbered slots (0-7) in the RSX FIFO. Each method encodes a 3-bit subchannel number
+  selecting which RSX engine receives it.
+- An **object handle** is a 32-bit identifier for an RSX engine (such as `0x31337000` for the 3D engine).
+  **`SET_OBJECT`** (method 0) binds an object handle to a subchannel.
+- **`NV0039`** is the RSX memory-to-memory copy engine. It copies lines of bytes between RSX local memory and main
+  memory, with optional pitches and byte strides.
 
-The standalone test suite runs twelve CTest cases (each `scene_*` test writes its rendered PNG to
+The standalone test suite runs fourteen CTest cases (each `scene_*` test writes its rendered PNG to
 `<build>/scenes/<name>.png`, and writes `<build>/scenes/<name>.diff.png` on a pixel mismatch):
 
-- **`make_scenes`**: runs `brr_scenes` into `<build>/scenes`, generating the synthetic `.brrc` captures and
-  `bad_record.brrc` as a CTest setup fixture.
+- **`make_scenes`**: runs `brr_scenes` into `<build>/scenes`, generating the synthetic `.brrc` captures,
+  `bad_record.brrc` and `far_record.brrc` as a CTest setup fixture.
 - **`scene_clear`**: one full-surface `1280x720` colour clear (`0xFF101830`), flipped.
 - **`scene_clear_scissor`**: a full-surface clear followed by a second clear bounded by a scissor rectangle.
 - **`scene_clear_clip`**: a full-surface clear followed by a second clear bounded by a surface clip rectangle away
@@ -103,6 +110,9 @@ The standalone test suite runs twelve CTest cases (each `scene_*` test writes it
 - **`scene_flip_then_write`**: a `64x32` target is cleared to blue and flipped, and then a walker CPU copy writes
   green into row 16 of it. The frame must show the target as it was at the flip, all blue. This checks that
   `brr_replay` takes the flip at its record and not at the copy that follows it.
+- **`scene_m2mf_display`**: an `NV0039` copy on subchannel 1 fills rows 8-23 of a `64x32` display buffer (recorded
+  black, with no render target) from a 272-byte-pitch local source starting at `x = 2` (byte offset 8). This checks
+  that `brr_replay` executes the copy in its single per-location guest memory array and displays the copied rows.
 - **`memory`**: runs `brr_memory_test` (`tests/memory.c`). The test keeps guest memory in its own process, so it
   needs no capture and no `ps3recomp`. It checks that:
   - each of the 11 formats with clears (see "Colour formats") is written back at a label in its guest-memory
@@ -157,9 +167,29 @@ The standalone test suite runs twelve CTest cases (each `scene_*` test writes it
   - a flip over a swizzled `A8R8G8B8` target: the renderer writes the target back and reads guest memory row by row
     rather than showing the target straight from the GPU;
   - a game write to a pixel in a swizzled target, followed by two clears of that row bracketing the written pixel,
-    found both by row hashing and with a page-write watch.
+    found both by row hashing and with a page-write watch;
+  - `NV0039` copies between and within local and main memory (plain, single block, negative pitches, byte strides 1-4,
+    forward, backward, vertical and strided overlap, destination pitch 0 writing all lines to one line, overlapping
+    destination lines, and default DMA locations when no DMA methods are sent), checked against an independent model
+    over both whole memories;
+  - refused `NV0039` copies leave guest memory unchanged: stride 0 or 5, over 64 MB copied
+    (`LINE_LENGTH * LINE_COUNT`), a source byte span over 64 MB (refused before requesting guest memory), source or
+    destination past mapped memory or wrapping 4 GB, source below offset 0, pitch `INT32_MIN`, line length or line
+    count 0, and a non-memory DMA handle;
+  - subchannel bindings with `SET_OBJECT`: moving `NV0039` to subchannel 2, binding the 3D engine to subchannel 1
+    (where clears reach the 3D engine and `NV0039` methods copy nothing), and binding an unknown object handle (whose
+    methods do nothing);
+  - `NV0039` copies out of a local render target (reading what the GPU drew) and into one (plain, every other byte,
+    negative destination pitch writing lines upwards, and overlapping destination lines), followed by a partial clear
+    and a label: write-back keeps both the copied bytes and untouched GPU pixels, and a flip shows the copied bytes
+    straight from the GPU target even while the page-write watch reports no external writes (confirming the renderer
+    uploaded the copy into the target);
+  - recording a capture during an overlapping `NV0039` copy inside a render target writes only two `BRR_REC_MEMORY`
+    records for the copy itself (source and destination), holding memory as it was before the copy wrote anything.
 - **`capture_bad_record`**: a crafted capture whose `BRR_REC_MEMORY` byte count (`0xFFFFFFFD`) wraps to 0 when rounded
   up in 32 bits; `brr_replay` must reject it with `"is cut short"`.
+- **`capture_far_record`**: a crafted capture with a 4-byte `BRR_REC_MEMORY` record at offset `0xFFFFFFFC` in local
+  memory (past RSX local memory's 256 MB limit); `brr_replay` must reject it with `"is outside RSX memory"`.
 
 ## Synthetic scenes and golden images
 
@@ -233,7 +263,8 @@ Exit codes:
 
 - `0`: pass.
 - `1`: mismatch with the golden reference image (different dimensions or pixels beyond tolerance).
-- `2`: invalid arguments, unreadable or truncated capture, no frame flipped, renderer failure, or PNG I/O error.
+- `2`: invalid arguments, a capture that is unreadable, truncated or has an out-of-range memory record, no frame
+  flipped, renderer failure, or PNG I/O error.
 - `3`: the two replay runs produced different frames.
 
 ## Recording and inspecting capture files
@@ -243,6 +274,13 @@ calls. Guest-memory reads are written as `BRR_REC_MEMORY` records immediately be
 Flips are written when the render thread processes them (after any guest-memory read they trigger), so replaying the
 records in order reproduces the live inputs. `brr_replay` takes each flip at its record, before it reads the next
 record.
+
+An `NV0039` copy records its source and destination spans after writing back overlapping render targets and before
+writing guest memory. It records nothing it writes, because replay executes the copy again. `brr_replay` stores guest
+memory as one array per location (local and main) up to the furthest recorded byte (unrecorded bytes below it read as
+0), so bytes loaded from `BRR_REC_MEMORY` records and bytes written by the renderer share the same buffer. `brr_replay`
+refuses records with an unknown location or past RSX memory (256 MB for local memory, 512 MB of IO space for main
+memory).
 
 Before a clear into a render target, or a flip that shows one, the renderer checks the target's guest memory for
 writes by something else (see "The page-write watch"). Each check that reads memory reads the target's whole memory,
@@ -342,11 +380,16 @@ starts.
   from the last look. The result is the same, but each check costs a read of the whole target, and a capture records
   all of that memory at each check (see "Recording and inspecting capture files").
 
-## Current status (step 1 and the first three parts of step 2)
+## Current status (step 1 and the first four parts of step 2)
 
-Step 1 ("Skeleton" in [docs/plan.md](plan.md)) and the first three parts of step 2 ("Render targets and memory":
-colour targets, depth and stencil targets, then swizzled render targets) implement the following.
+Step 1 ("Skeleton" in [docs/plan.md](plan.md)) and the first four parts of step 2 ("Render targets and memory":
+colour targets, depth and stencil targets, swizzled render targets, then `NV0039` copies and subchannel bindings)
+implement the following.
 
+- FIFO subchannel tracking via `SET_OBJECT` (method 0) across all eight subchannels, starting from the default
+  bindings of `libgcm` (the PS3's low-level RSX graphics library; see "Subchannel bindings and NV0039 copies").
+- `NV0039` memory-to-memory copies on the CPU, kept in step with render targets on both sides (see "Subchannel bindings
+  and NV0039 copies").
 - Colour clears (`CLEAR_SURFACE` with all four RGBA channels enabled), clipped to the intersection of the scissor
   rectangle and the surface clip (and, for a swizzled surface, its size).
 - Depth and stencil clears (bit 0 and bit 1 of `CLEAR_SURFACE`'s argument, together or alone) into the zeta
@@ -374,8 +417,8 @@ depth targets alike, except where a rule says otherwise.
   every target in main memory and every local target of at most 4096 pixels (samples, for an antialiased target).
   It then waits until the GPU has finished all submitted work. The walker makes the write after the hook returns.
 - **Walker reads.** Before a walker CPU copy reads guest memory (the `guest_read` hook), the renderer writes back the
-  targets over that memory. Larger local targets are written back only here, or when a flip or another surface
-  needs their memory.
+  targets over that memory. Larger local targets are written back only here, before an `NV0039` copy (see "Subchannel
+  bindings and NV0039 copies"), or when a flip or another surface needs their memory.
 - **Walker writes.** After a walker CPU copy writes guest memory (the `guest_wrote` hook), the targets over that
   memory take the written pixels. In a row where the GPU drew something, a target takes only the written pixels. In
   a row where it drew nothing, it takes the whole row from guest memory. After 64 uploads for one write, the rest of
@@ -571,6 +614,55 @@ Known limits of swizzled surfaces:
   (`src/gallium/drivers/nouveau/nv30/nv30_state_validate.c`) notes that the hardware rounds render-target offsets down
   to 64 bytes, and the driver clears the low 6 bits of the colour and depth offsets for linear and swizzled targets.
 
+### Subchannel bindings and NV0039 copies
+
+The RSX FIFO has eight numbered subchannels (0-7). Each method encodes a 3-bit subchannel number `(method >> 13) & 7`
+and a method offset `method & 0x1FFC`. `hook_method` tracks `SET_OBJECT` (method 0), which binds a 32-bit object handle
+to a subchannel, and routes later methods on that subchannel to the engine of the bound object (`object_of` in
+`src/brr.c`). Until a `SET_OBJECT` arrives, the default bindings from `libgcm` (the PS3's low-level RSX graphics
+library) apply:
+
+- subchannel 0: 3D engine (`NV4097`, handle `0x31337000`);
+- subchannel 1: memory-to-memory copy (`NV0039`, `0x31337303`);
+- subchannel 2: unbound;
+- subchannel 3: linear 2D surface (`NV3062`, `0x313371C3`);
+- subchannel 4: swizzled 2D surface (`NV309E`, `0x31337A73`);
+- subchannel 5: inline image upload (`NV308A`, `0x31337808`);
+- subchannel 6: scaled image copy (`NV3089`, `0x3137AF00`);
+- subchannel 7: driver object (`0xCAFEBABE`, whose methods the walker runs).
+
+When `SET_OBJECT` names an unknown object handle, the renderer marks that subchannel unbound, prints a one-time warning
+on `stderr`, and ignores later methods on that subchannel. Methods sent to subchannels bound to `NV3062`, `NV309E`,
+`NV308A`, `NV3089` or the driver object are recorded in captures and left to `ps3recomp`'s walker. Unlike `ps3recomp`'s
+walker, which by default routes both subchannels 0 and 1 to the 3D engine, this renderer starts from `libgcm`'s
+bindings and follows `SET_OBJECT`. If a game binds `NV4097` to subchannel 1 with `SET_OBJECT`, the renderer routes
+subchannel 1 to the 3D engine; if it sends 3D methods on subchannel 1 without a `SET_OBJECT`, the renderer treats them
+as `NV0039` methods.
+
+Because `ps3recomp`'s walker only logs `NV0039` methods and copies nothing, this renderer runs `NV0039` copies on the
+CPU. Writing `BUFFER_NOTIFY` (`0x0328`) copies `LINE_COUNT` (`0x0320`) lines of `LINE_LENGTH` (`0x031C`) bytes from
+`OFFSET_IN` (`0x030C`) to `OFFSET_OUT` (`0x0310`). Consecutive lines are separated by signed `PITCH_IN` (`0x0314`) and
+`PITCH_OUT` (`0x0318`) bytes. `FORMAT` (`0x0324`) sets the source byte stride in bits 0-7 and the destination byte
+stride in bits 8-15 (each 1-4: one byte is read every in-stride bytes and written every out-stride bytes). `DMA_IN`
+(`0x0184`) and `DMA_OUT` (`0x0188`) select the source and destination memory locations using DMA handles `0xFEED0000`
+(local memory) or `0xFEED0001` (main memory); they reset to main memory in and local memory out.
+
+- **Render targets.** Before copying, the renderer writes back all render targets overlapping the source or destination
+  span. Destination targets are written back too because a copy can overwrite part of a pixel or skip bytes with a
+  stride, and updating a target afterwards uploads whole pixels from guest memory. After writing guest memory, targets
+  overlapping the destination upload the copied bytes without recording extra capture reads.
+- **Overlap.** When source and destination overlap (checked on host pointers), the renderer reads the whole source into
+  a temporary buffer before writing the destination. This matches RPCS3; actual hardware behaviour on overlap is an
+  open question in [docs/plan.md](plan.md).
+- **Refused copies.** A `LINE_LENGTH` or `LINE_COUNT` of 0 does nothing. Invalid parameters skip the copy with a
+  one-time warning: a non-memory DMA handle, a stride outside 1-4, more than 64 MB copied (`LINE_LENGTH * LINE_COUNT`),
+  a source or destination byte span over 64 MB, or a span outside the 4 GB offset range (below 0 or past 4 GB).
+  Unmapped guest memory skips the copy with a separate one-time warning. Per PSL1GHT's `rsxSetTransferData`, `libgcm`
+  splits transfers into at most 2047 lines of at most `0x3FFFFF` bytes with pitches within `+-32768`, so valid copies
+  stay well under 64 MB.
+
+`NV3062`, `NV309E`, `NV308A` and `NV3089` stay walker CPU copies until the 2D engines move to the GPU.
+
 ### Not implemented yet
 
 - `G8B8` surfaces.
@@ -580,10 +672,9 @@ Known limits of swizzled surfaces:
 - Depth targets on a GPU backend that accepts neither DXIL nor SPIR-V shaders, such as Metal (see "Depth formats").
 - Clears of only some colour channels.
 - Draws, textures, shaders and occlusion queries.
-- The 2D engines on the GPU. In `ps3recomp` they stay walker CPU copies, which reach the renderer through the
-  `guest_read` and `guest_wrote` hooks.
-- NV0039 (a memory-to-memory copy) on the GPU. `ps3recomp`'s walker copies nothing for NV0039; it logs only the
-  first methods it sees.
+- The 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) on the GPU. In `ps3recomp` they stay walker CPU copies, which
+  reach the renderer through the `guest_read` and `guest_wrote` hooks.
+- `NV0039` copies on the GPU (currently made by the renderer on the CPU; see "Subchannel bindings and NV0039 copies").
 
 The renderer prints a one-time warning on `stderr` the first time it skips each of these:
 
@@ -593,7 +684,12 @@ The renderer prints a one-time warning on `stderr` the first time it skips each 
 - a clear of an antialiased swizzled surface or a swizzled surface larger than `8192x8192` (one warning for both; the
   whole clear is skipped, depth and stencil included);
 - a swizzled surface of a format wider than 4 bytes (`F_W16Z16Y16X16` or `F_W32Z32Y32X32`; not reached by clears yet,
-  since those formats have no clears yet).
+  since those formats have no clears yet);
+- a `SET_OBJECT` naming an object handle the renderer does not know (methods on that subchannel are ignored);
+- an `NV0039` copy with a DMA handle, format or size the renderer does not take (non-memory DMA handle, stride outside
+  1-4, over 64 MB copied (`LINE_LENGTH * LINE_COUNT`), a source or destination byte span over 64 MB, or a span outside
+  the 4 GB offset range);
+- an `NV0039` copy whose source or destination falls outside mapped guest memory.
 
 In `ps3recomp`'s host harness (`ps3recomp_host`), only the default clear scene passes. Its draw modes (`--draw`,
 `--tex`, `--tex-io`, `--depth`, `--quads`) fail as expected because drawing is not implemented yet. Its other

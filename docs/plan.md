@@ -1,8 +1,9 @@
 # Plan
 
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
-order. Step 1 (the skeleton) and the first three parts of step 2 (colour targets, depth and stencil targets, then
-swizzled render targets) are done; see [building.md](building.md) for how to build and test them.
+order. Step 1 (the skeleton) and the first four parts of step 2 (colour targets, depth and stencil targets, swizzled
+render targets, then NV0039 memory-to-memory copies and FIFO subchannel bindings) are done; see
+[building.md](building.md) for how to build and test them.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
 References under `port/` are to [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) at `1b95f51`.
@@ -236,12 +237,22 @@ the render targets' contents at the start of the frame.
        order, interleaving the bits of `(x, y)` coordinates rather than storing rows in order) up to `8192x8192` for
        non-antialiased surfaces in formats up to 4 bytes per pixel, with write-back of drawn pixels, each contiguous
        byte range of a walker write split into aligned power-of-two runs, and write-back and drop when the same memory
-       is reused as a linear target or another swizzled size.
+       is reused as a linear target or another swizzled size;
+     - FIFO subchannel tracking across all eight numbered subchannels (0-7) via `SET_OBJECT` (method 0, which binds a
+       32-bit object handle to a subchannel), starting from the default bindings of `libgcm` (the PS3's low-level RSX
+       graphics library): `NV4097` on 0, `NV0039` on 1, `NV3062` on 3, `NV309E` on 4, `NV308A` on 5, `NV3089` on 6,
+       and the driver object on 7;
+     - `NV0039` memory-to-memory copies executed by the renderer on the CPU (since `ps3recomp`'s walker only logs
+       `NV0039`), with signed pitches, byte strides 1-4, overlapping source and destination buffered as reading the
+       whole source first, render targets over the source or destination written back beforehand, and destination
+       targets updated afterwards; plus single-array-per-location guest memory in `brr_replay` (so captured memory
+       reads and renderer writes share one buffer) with RSX memory bounds checks (256 MB local, 512 MB main IO space).
    - Left:
      - G8B8, clears of the two wide float formats (`F_W16Z16Y16X16` and `F_W32Z32Y32X32`), and swizzled targets for
        those two formats (which need the 4-byte swizzle unit);
-     - the 2D engines and NV0039 on the GPU. Until then, the 2D engines stay CPU copies made by ps3recomp's walker,
-       which reports them to the renderer through the `guest_read` and `guest_wrote` hooks.
+     - the 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) and `NV0039` on the GPU. Until then, the 2D engines stay
+       CPU copies made by `ps3recomp`'s walker (reported to the renderer through the `guest_read` and `guest_wrote`
+       hooks), and `NV0039` runs on the CPU in this renderer.
 3. **Shaders.** The decoder, the intermediate form, the emitter, the interpreter fallback and the disk cache.
 4. **Textures.**
    - Every format, with swizzled and tiled layouts.
@@ -270,6 +281,8 @@ test pinned to the current default, so a later hardware result changes one place
 | Colour surfaces in guest memory | Each pixel is one big-endian word: 16 bits for R5G6B5 and X1R5G5B5, 8 for B8, 32 for the other formats. The two float formats store one big-endian word per component (16-bit halves for W16Z16Y16X16, 32-bit floats for W32Z32Y32X32) in the order X, Y, Z, W. The X formats (X1R5G5B5, X8R8G8B8, X8B8G8R8) write their unused bits as 0 (Z variants) or 1 (O variants). G8B8: unknown (see "Open questions"). Coded in `src/surface.c`; `tests/memory.c` pins the 11 formats that have clears; the two float formats have no target until they have clears. | The byte swaps and channel order that RPCS3 applies to each surface format when it moves one to or from guest memory (`rpcs3/Emu/RSX/GL/GLRenderTargets.cpp`, `GLTexture.cpp`), and its comment "Prefix o = 1, z = 0". No PS3 test recorded. |
 | Colour clear value | CLEAR_SURFACE writes COLOR_CLEAR_VALUE's bits as one pixel of the surface's format: the low 16 bits for a 16-bit format, the low 8 bits for B8, all 32 bits for the 32-bit formats. The two float formats: unknown (see "Open questions"). Coded in `brr_clear_value` (`src/surface.c`) and pinned by `tests/memory.c`. | Mesa's nv30 driver packs the clear colour in the surface's own format (`src/gallium/drivers/nouveau/nv30/nv30_clear.c`, `pack_rgba`). No PS3 test recorded. |
 | Anti-aliasing sample positions | Unknown. Anti-aliased surfaces are drawn supersampled, one pixel per sample, instead of with host MSAA. The positions go in one table. | None recorded |
+| Subchannel bindings | `SET_OBJECT` (method 0) binds a 32-bit object handle to one of the eight FIFO subchannels `(method >> 13) & 7`. Until a `SET_OBJECT` arrives, `libgcm`'s initial bindings apply: 0 `NV4097` (`0x31337000`), 1 `NV0039` (`0x31337303`), 2 unbound, 3 `NV3062` (`0x313371C3`), 4 `NV309E` (`0x31337A73`), 5 `NV308A` (`0x31337808`), 6 `NV3089` (`0x3137AF00`), 7 the driver object (`0xCAFEBABE`). Binding an unknown handle with `SET_OBJECT` prints a one-time warning on `stderr`, and later methods on that subchannel are ignored. Coded in `libgcm_objects`, `object_of` and `hook_method` (`src/brr.c`); pinned by `tests/memory.c`. | RPCS3's reset image (`rpcs3/Emu/RSX/rsx_methods.cpp`, read for facts only); PSL1GHT's `librsx` uses the same subchannels. No PS3 test recorded. |
+| NV0039 (memory to memory) | `BUFFER_NOTIFY` (`0x0328`) copies `LINE_COUNT` (`0x0320`) lines of `LINE_LENGTH` (`0x031C`) bytes from `OFFSET_IN` (`0x030C`) to `OFFSET_OUT` (`0x0310`), lines signed `PITCH_IN` (`0x0314`) and `PITCH_OUT` (`0x0318`) bytes apart. `FORMAT` (`0x0324`) bits 0-7 set the source byte stride and bits 8-15 the destination byte stride (1-4: one byte read every in-stride bytes, one written every out-stride bytes). `DMA_IN` (`0x0184`) and `DMA_OUT` (`0x0188`) accept `0xFEED0000` (local) or `0xFEED0001` (main), reset to main in and local out. Overlapping source and destination copy as if the whole source were read first. Zero `LINE_LENGTH` or `LINE_COUNT` does nothing. Non-memory DMA handles, strides outside 1-4, over 64 MB copied (`LINE_LENGTH * LINE_COUNT`), a source or destination byte span over 64 MB, or spans outside the 4 GB offset range skip the copy with a one-time warning; unmapped guest memory skips it with a separate one-time warning. Coded in `nv0039_copy` and `brr_create` (`src/brr.c`); pinned by `tests/memory.c` and `tests/scenes.c`. | Method offsets, reset DMAs, signed pitches, byte strides and overlap buffering: RPCS3 (`rpcs3/Emu/RSX/NV47/HW/nv0039.cpp` and `rsx_methods.cpp`, read for facts only). Split limits (at most 2047 lines of at most `0x3FFFFF` bytes, pitches within `+-32768`): PSL1GHT's `rsxSetTransferData`. No PS3 test recorded. |
 
 ## Open questions
 
@@ -286,7 +299,11 @@ test pinned to the current default, so a later hardware result changes one place
   - the anti-aliasing sample positions;
   - how a G8B8 colour surface lies in guest memory;
   - what CLEAR_SURFACE writes to the two float colour formats (F_W16Z16Y16X16, F_W32Z32Y32X32), whose pixels are
-    wider than COLOR_CLEAR_VALUE's 32 bits.
+    wider than COLOR_CLEAR_VALUE's 32 bits;
+  - what the RSX does for an `NV0039` copy whose source and destination overlap in memory: whether it reads the whole
+    source before writing (this renderer's default, as RPCS3 does) or streams lines so writes overwrite later reads;
+  - whether the RSX masks oversized `NV0039` fields (such as line count, line length or pitches) in hardware, or
+    whether the 2047-line and `0x3FFFFF`-byte limits are `libgcm`'s own split limits.
 
   A PSL1GHT test program can cover these. RPCS3 can run it to check the program itself. Only a run on a real PS3,
   once one is available, settles the facts.

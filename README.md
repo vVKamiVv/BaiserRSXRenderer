@@ -5,11 +5,11 @@ A GPU renderer for PS3 static recompilations built on
 RSX) to draw, on Direct3D 12, Vulkan or Metal through SDL3's GPU API. It is the PS3 sibling of
 [BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer), which does the same for PSP recomps.
 
-> **Early stage: it cannot draw a game yet.** Step 1 of [docs/plan.md](docs/plan.md) and the first three parts of
+> **Early stage: it cannot draw a game yet.** Step 1 of [docs/plan.md](docs/plan.md) and the first four parts of
 > step 2 are done. The renderer fills render targets with one colour, depth or stencil value (a clear), keeps them in
-> step with the PS3's memory, and shows finished frames on screen. Drawing shapes, textures and the game's shaders
-> are later steps of the plan. The plan also lists the gaps in ps3recomp's renderers that this renderer is meant to
-> close.
+> step with the PS3's memory, makes the RSX's plain memory-to-memory copies, and shows finished frames on screen.
+> Drawing shapes, textures and the game's shaders are later steps of the plan. The plan also lists the gaps in
+> ps3recomp's renderers that this renderer is meant to close.
 
 **No game data is in this repository.** The renderer only draws the commands a recompiled game sends it at run time.
 Its tests use no game files.
@@ -50,10 +50,24 @@ only. On Metal, the renderer prints a message and skips depth and stencil clears
 Swizzled targets don't work yet for antialiased surfaces or for the two float colour formats (`F_W16Z16Y16X16`
 and `F_W32Z32Y32X32`). The renderer skips them and prints a warning the first time.
 
-Still missing from step 2: the `G8B8` colour format, clears of the two float colour formats, and doing the work of
-the RSX's 2D engines (which copy and scale images) and of NV0039 (a memory-to-memory copy) on the GPU. Draws come in
-step 3, and the rest in later steps. [docs/building.md](docs/building.md#render-targets-and-guest-memory) explains
-the details.
+The RSX's command stream has eight numbered slots, called subchannels. With the `SET_OBJECT` command, the game says
+which of the RSX's engines sits in each slot. The renderer follows these choices. Until the game makes one, it uses
+the layout that libgcm (the PS3's graphics library) sets up. If the game puts an engine the renderer does not know
+into a slot, the renderer ignores that slot's commands and prints a warning the first time.
+
+The renderer also makes NV0039 copies, the RSX's plain memory-to-memory copy. ps3recomp's walk of the command buffer
+never made them. Before a copy, the renderer writes what the GPU drew back into the memory on both sides. After the
+copy, the render targets over the copied memory take the new bytes. For now the renderer makes these copies on the
+CPU. [docs/building.md](docs/building.md#subchannel-bindings-and-nv0039-copies) explains both.
+
+Still missing from step 2:
+- the `G8B8` colour format and clears of the two float colour formats. Both need facts that only a test on a real
+  PS3 can give;
+- doing the work of the RSX's 2D engines (which copy and scale images) and of NV0039 on the GPU. Until then,
+  ps3recomp still makes the 2D engines' copies on the CPU.
+
+Draws come in step 3, and the rest in later steps.
+[docs/building.md](docs/building.md#render-targets-and-guest-memory) explains the details.
 
 This repository holds two patches for ps3recomp, in [patches/](patches/README.md):
 - the first adds a hook table (`rsx_raw_hooks`) that passes the renderer those methods;
@@ -90,17 +104,21 @@ changing them.
 The renderer is tested without any game:
 - **Synthetic scenes.** [tests/scenes.c](tests/scenes.c) writes short, hand-made RSX command streams: clears limited
   to a rectangle, two display buffers, several render targets at once, antialiased surfaces, a frame shown before a
-  later write into it, and bad sizes the renderer must refuse. The reference image for each scene is worked out from
-  the scene's own numbers, not drawn by the renderer.
+  later write into it, an NV0039 copy into a display buffer, and bad sizes the renderer must refuse. The reference
+  image for each scene is worked out from the scene's own numbers, not drawn by the renderer.
 - **Memory test.** [tests/memory.c](tests/memory.c) keeps a stand-in for the PS3's memory inside the test program.
   It checks that colour and depth targets load from that memory, take what something else writes there, and are
   written back to it in each format's own byte layout. Every 16-bit depth value, 65536 different 24-bit depth values
   and every stencil value go through the GPU and come back unchanged. Swizzled colour targets are tested at several
   sizes, down to 1x1 pixel, in video memory and in main memory, and swizzled 16-bit and 24-bit depth targets too. The
   test also reuses one stretch of memory for swizzled targets of different sizes and for a row-by-row one, and shows
-  a display buffer that lies over a swizzled target.
+  a display buffer that lies over a swizzled target. It checks NV0039 copies within and between video memory and
+  main memory against a separate model of both memories, and copies the renderer must refuse. It checks the game
+  moving engines between subchannels, and copies out of and into render targets.
 - **Captures and `brr_replay`.** A capture file records everything the renderer receives. `brr_replay` draws a
-  capture again and compares the frame with a reference image.
+  capture again and compares the frame with a reference image. For an NV0039 copy, the capture holds the memory on
+  both sides as it was before the copy, and `brr_replay` makes the copy again. `brr_replay` refuses a capture that
+  points past the RSX's memory.
 - **ps3recomp's test harness.** With the patches applied, ps3recomp's own default clear scene runs through
   ps3recomp, the hook table and this renderer, and must come out right.
 
