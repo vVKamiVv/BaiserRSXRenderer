@@ -28,6 +28,9 @@
 /* Local targets this small, colour or depth, are written back at each label too (docs/plan.md, "Correct by
  * default"). */
 #define BRR_SMALL_TARGET 4096u
+
+/* The engines a FIFO subchannel can drive, by the object bound to it with SET_OBJECT (method 0). */
+enum { OBJ_NONE, OBJ_NV4097, OBJ_NV0039, OBJ_NV3062, OBJ_NV309E, OBJ_NV308A, OBJ_NV3089 };
 #define BRR_MAX_PAINT 8 /* one per host texture format surface.h uses */
 
 /* NV4097 registers read here that rsx_dispatch has no getter for. */
@@ -84,6 +87,8 @@ typedef struct display_buffer {
 struct brr {
     rsx_raw_hooks hooks;
     rsx_dispatch* rsx;
+    uint8_t bound[8];              /* the object on each subchannel, OBJ_* */
+    uint32_t nv0039[0x0330u / 4u]; /* NV0039 registers, by method offset */
     brr_guest_fn guest;
     void* guest_user;
     brr_watch_fn watch;
@@ -1397,15 +1402,149 @@ static void take_flips(brr* r)
     }
 }
 
+/* ---- the 2D engines ------------------------------------------------------------------------------------------ */
+
+/* libgcm's object handles and the subchannels it binds them to before the game runs, from RPCS3's reset image
+ * (rpcs3/Emu/RSX/rsx_methods.cpp, read for facts only); PSL1GHT's librsx uses the same subchannels. A SET_OBJECT in
+ * the FIFO binds another. */
+static const uint32_t libgcm_objects[8] = {0x31337000u, 0x31337303u, 0,           0x313371C3u,
+                                           0x31337A73u, 0x31337808u, 0x3137AF00u, 0};
+
+static uint8_t object_of(uint32_t handle)
+{
+    switch (handle) {
+    case 0x31337000u: return OBJ_NV4097;
+    case 0x31337303u: return OBJ_NV0039;
+    case 0x313371C3u: return OBJ_NV3062;
+    case 0x31337A73u: return OBJ_NV309E;
+    case 0x31337808u: return OBJ_NV308A;
+    case 0x3137AF00u: return OBJ_NV3089;
+    default: return OBJ_NONE;
+    }
+}
+
+/* The targets over guest memory that a CPU copy wrote, `rows` runs of `rbytes` bytes `pitch` apart, take the bytes. */
+static void into_targets(brr* r, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t rbytes, uint32_t rows)
+{
+    const uint64_t size = span_of(pitch, rbytes, rows);
+    for (uint32_t i = 0; i < r->ntargets; i++)
+        if (overlaps(&r->targets[i], location, offset, size))
+            wrote_into(r, &r->targets[i], offset, pitch, rbytes, rows);
+}
+
+/* NV0039 (memory to memory), by method offset. Facts from RPCS3 (rpcs3/Emu/RSX/NV47/HW/nv0039.cpp) and PSL1GHT's
+ * rsxSetTransferData, read for facts only. */
+#define NV0039_DMA_IN        0x0184u
+#define NV0039_DMA_OUT       0x0188u
+#define NV0039_OFFSET_IN     0x030Cu
+#define NV0039_OFFSET_OUT    0x0310u
+#define NV0039_PITCH_IN      0x0314u
+#define NV0039_PITCH_OUT     0x0318u
+#define NV0039_LINE_LENGTH   0x031Cu
+#define NV0039_LINE_COUNT    0x0320u
+#define NV0039_FORMAT        0x0324u
+#define NV0039_BUFFER_NOTIFY 0x0328u
+/* libgcm splits a copy into at most 2047 lines of at most 0x3FFFFF bytes, with pitches within +-32768 (PSL1GHT), so
+ * none reaches 64 MB of work; one that does is a bad value. */
+#define BRR_MAX_COPY (64ull << 20)
+
+static int dma_location(uint32_t dma, uint32_t* location)
+{
+    if (dma != 0xFEED0000u && dma != 0xFEED0001u) return 0;
+    *location = dma == 0xFEED0001u ? RSX_RAW_LOCATION_MAIN : RSX_RAW_LOCATION_LOCAL;
+    return 1;
+}
+
+/* The bytes [*lo, *lo + *span) that `rows` runs of `rbytes` bytes, `pitch` apart from `offset` (either way), touch:
+ * 0 when they leave a location's 4 GB. */
+static int run_bytes(uint32_t offset, int32_t pitch, uint32_t rbytes, uint32_t rows, uint32_t* lo, uint64_t* span)
+{
+    const int64_t first = (int64_t)offset + (pitch < 0 ? (int64_t)pitch * (rows - 1u) : 0);
+    const uint64_t s = (uint64_t)(pitch < 0 ? -(int64_t)pitch : pitch) * (rows - 1u) + rbytes;
+    if (first < 0 || s > 0xFFFFFFFFull || (uint64_t)first + s > 0x100000000ull) return 0;
+    *lo = (uint32_t)first;
+    *span = s;
+    return 1;
+}
+
+/* BUFFER_NOTIFY: LINE_COUNT lines of LINE_LENGTH bytes from OFFSET_IN to OFFSET_OUT, lines PITCH_IN and PITCH_OUT
+ * bytes apart (signed). FORMAT's low byte is the source's byte stride and the next byte the destination's: one byte is
+ * read every in-stride bytes and written every out-stride bytes. ps3recomp's walker does nothing for NV0039, so the
+ * copy is made here, on the CPU, with the targets on both sides kept in step. */
+static void nv0039_copy(brr* r)
+{
+    static int bad, unmapped;
+    const uint32_t* g = r->nv0039;
+    const uint32_t len = g[NV0039_LINE_LENGTH >> 2], rows = g[NV0039_LINE_COUNT >> 2];
+    const uint32_t fin = g[NV0039_FORMAT >> 2] & 0xFFu, fout = (g[NV0039_FORMAT >> 2] >> 8) & 0xFFu;
+    const int32_t pin = (int32_t)g[NV0039_PITCH_IN >> 2], pout = (int32_t)g[NV0039_PITCH_OUT >> 2];
+    if (!len || !rows) return;
+    uint32_t lin, lout, in, out;
+    uint64_t sin, sout;
+    if (!dma_location(g[NV0039_DMA_IN >> 2], &lin) || !dma_location(g[NV0039_DMA_OUT >> 2], &lout) || fin - 1u > 3u ||
+        fout - 1u > 3u || (uint64_t)len * rows > BRR_MAX_COPY ||
+        !run_bytes(g[NV0039_OFFSET_IN >> 2], pin, (len - 1u) * fin + 1u, rows, &in, &sin) ||
+        !run_bytes(g[NV0039_OFFSET_OUT >> 2], pout, (len - 1u) * fout + 1u, rows, &out, &sout)) {
+        warn_once(&bad, "an NV0039 copy with a DMA, format or size the renderer does not take is skipped");
+        return;
+    }
+    /* What the GPU drew on both sides goes back first: the targets over the destination then take whole pixels from
+     * guest memory, and a copy may write only some bytes of a pixel, or skip bytes. */
+    flush_range(r, lin, in, sin, 0, NULL);
+    flush_range(r, lout, out, sout, 0, NULL);
+    const uint8_t* s = guest_at(r, lin, in, (uint32_t)sin, 1);
+    uint8_t* d = guest_at(r, lout, out, (uint32_t)sout, 0);
+    if (!s || !d) {
+        warn_once(&unmapped, "an NV0039 copy outside mapped guest memory is skipped");
+        return;
+    }
+    s += g[NV0039_OFFSET_IN >> 2] - in;
+    d += g[NV0039_OFFSET_OUT >> 2] - out;
+    /* A source and destination that overlap go through a copy of the source, as in RPCS3. */
+    uint8_t* tmp = NULL;
+    uint32_t step = fin;
+    int64_t sp = pin;
+    if (lin == lout && in < out + sout && out < in + sin) {
+        tmp = (uint8_t*)malloc((size_t)len * rows);
+        if (!tmp) return;
+        for (uint32_t y = 0; y < rows; y++)
+            for (uint32_t x = 0; x < len; x++) tmp[(size_t)y * len + x] = s[(int64_t)y * pin + (int64_t)x * fin];
+        s = tmp;
+        step = 1;
+        sp = len;
+    }
+    for (uint32_t y = 0; y < rows; y++) {
+        const uint8_t* sr = s + (int64_t)y * sp;
+        uint8_t* dr = d + (int64_t)y * pout;
+        if (step == 1 && fout == 1) memcpy(dr, sr, len);
+        else
+            for (uint32_t x = 0; x < len; x++) dr[(size_t)x * fout] = sr[(size_t)x * step];
+    }
+    free(tmp);
+    const uint32_t ap = (uint32_t)(pout < 0 ? -(int64_t)pout : pout), rb = (len - 1u) * fout + 1u;
+    into_targets(r, lout, out, ap, rb, rows);
+}
+
 /* ---- hooks --------------------------------------------------------------------------------------------------- */
 
 static void hook_method(void* user, uint32_t method, uint32_t arg)
 {
     brr* r = (brr*)user;
     take_flips(r);
-    /* Subchannels 0 and 1 carry the 3D engine (ps3recomp's walker routes them so, unless GCM_SUBCH1_2D is set).
-     * The 2D engines and the driver methods on the others move here in step 2. */
-    if ((method >> 13) <= 1u) rsx_dispatch_method(r->rsx, method & 0x1FFCu, arg);
+    /* The object bound to the subchannel says which engine the method is for. NV3062, NV309E, NV308A and NV3089 stay
+     * the walker's CPU copies for now, and the driver methods on subchannel 7 are the walker's. */
+    const uint32_t sub = (method >> 13) & 7u, m = method & 0x1FFCu;
+    if (m == 0) {
+        static int unknown;
+        r->bound[sub] = object_of(arg);
+        if (!r->bound[sub])
+            warn_once(&unknown, "a SET_OBJECT names an object the renderer does not know; its methods are ignored");
+    } else if (r->bound[sub] == OBJ_NV4097) {
+        rsx_dispatch_method(r->rsx, m, arg);
+    } else if (r->bound[sub] == OBJ_NV0039 && m < sizeof r->nv0039) {
+        r->nv0039[m >> 2] = arg;
+        if (m == NV0039_BUFFER_NOTIFY) nv0039_copy(r);
+    }
     const uint32_t w[2] = {method, arg};
     record(r, BRR_REC_METHOD, w, 2, NULL, 0);
 }
@@ -1480,10 +1619,7 @@ static void hook_guest_wrote(void* user, uint32_t location, uint32_t offset, uin
 {
     brr* r = (brr*)user;
     /* The bytes are in memory already: the targets take them before a queued flip can look at either. */
-    const uint64_t size = span_of(pitch, rbytes, rows);
-    for (uint32_t i = 0; i < r->ntargets; i++)
-        if (overlaps(&r->targets[i], location, offset, size))
-            wrote_into(r, &r->targets[i], offset, pitch, rbytes, rows);
+    into_targets(r, location, offset, pitch, rbytes, rows);
     const uint32_t w[5] = {location, offset, pitch, rbytes, rows};
     record(r, BRR_REC_GUEST_WROTE, w, 5, NULL, 0);
     take_flips(r);
@@ -1539,6 +1675,9 @@ brr* brr_create(const brr_desc* desc)
     sink.clear = on_clear;
     rsx_dispatch_init(r->rsx, &sink);
     seed_reset_state(r->rsx);
+    for (uint32_t i = 0; i < 8; i++) r->bound[i] = object_of(libgcm_objects[i]);
+    r->nv0039[NV0039_DMA_IN >> 2] = 0xFEED0001u;
+    r->nv0039[NV0039_DMA_OUT >> 2] = 0xFEED0000u;
 
     /* SDL3 creates a GPU device only with its video subsystem up, window or not. */
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {

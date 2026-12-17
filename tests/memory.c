@@ -101,7 +101,11 @@ static brr* make(int watch_mode)
     return r;
 }
 
-static void method(brr* r, uint32_t m, uint32_t arg) { brr_hooks(r)->method(brr_hooks(r)->user, m, arg); }
+static uint32_t g_sub; /* the subchannel `method` sends on */
+static void method(brr* r, uint32_t m, uint32_t arg)
+{
+    brr_hooks(r)->method(brr_hooks(r)->user, (g_sub << 13) | m, arg);
+}
 
 static void scissor(brr* r, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
@@ -1004,6 +1008,192 @@ static void test_swizzled_game_write(void)
     }
 }
 
+/* ---- NV0039 (memory to memory) ------------------------------------------------------------------------------ */
+
+typedef struct copy_case {
+    const char* name;
+    uint32_t lin, in, lout, out;
+    int32_t pin, pout;
+    uint32_t len, rows, fin, fout;
+} copy_case;
+
+static uint8_t g_expect[2][MEM_SIZE];
+
+/* A copy's methods on subchannel `sub`, BUFFER_NOTIFY last. */
+static void m2mf(brr* r, uint32_t sub, const copy_case* c)
+{
+    const uint32_t b = sub << 13;
+    method(r, b | 0x0184, 0xFEED0000u | c->lin);
+    method(r, b | 0x0188, 0xFEED0000u | c->lout);
+    method(r, b | 0x030C, c->in);
+    method(r, b | 0x0310, c->out);
+    method(r, b | 0x0314, (uint32_t)c->pin);
+    method(r, b | 0x0318, (uint32_t)c->pout);
+    method(r, b | 0x031C, c->len);
+    method(r, b | 0x0320, c->rows);
+    method(r, b | 0x0324, c->fin | (c->fout << 8));
+    method(r, b | 0x0328, 0);
+}
+
+/* The copy in g_expect: every source byte is read before any destination byte is written. */
+static void m2mf_expect(const copy_case* c)
+{
+    uint8_t* tmp = (uint8_t*)malloc((size_t)c->len * c->rows);
+    for (int pass = 0; pass < 2; pass++)
+        for (uint32_t y = 0; y < c->rows; y++)
+            for (uint32_t x = 0; x < c->len; x++) {
+                uint8_t* t = tmp + (size_t)y * c->len + x;
+                if (!pass) *t = g_expect[c->lin][c->in + (int64_t)y * c->pin + (int64_t)x * c->fin];
+                else g_expect[c->lout][c->out + (int64_t)y * c->pout + (int64_t)x * c->fout] = *t;
+            }
+    free(tmp);
+}
+
+static void fill_all(void)
+{
+    fill(g_mem[LOCAL], MEM_SIZE);
+    fill(g_mem[MAIN], MEM_SIZE);
+    memcpy(g_expect, g_mem, sizeof g_expect);
+}
+
+static void check_all(const char* what)
+{
+    check_mem(what, LOCAL, 0, g_expect[LOCAL], MEM_SIZE);
+    check_mem(what, MAIN, 0, g_expect[MAIN], MEM_SIZE);
+}
+
+/* Copies between and within the two locations: pitches either way, byte strides, overlapping source and destination,
+ * and destination lines over each other. Memory outside each destination stays as it was. */
+static void test_nv0039_copies(void)
+{
+    static const copy_case cases[] = {
+        {"plain", LOCAL, 0x1000, MAIN, 0x8000, 64, 80, 48, 5, 1, 1},
+        {"one block", LOCAL, 0x2000, LOCAL, 0x9000, 0, 0, 3000, 1, 1, 1},
+        {"pitches below 0", MAIN, 0x4400, LOCAL, 0xA800, -64, -100, 40, 6, 1, 1},
+        {"strides 2 to 4", LOCAL, 0x5000, MAIN, 0xB000, 200, 120, 30, 3, 2, 4},
+        {"strides 4 to 1", MAIN, 0x6000, MAIN, 0xC000, 128, 32, 25, 4, 4, 1},
+        {"strides 3 to 2", LOCAL, 0x7000, LOCAL, 0xD000, 100, 70, 33, 3, 3, 2},
+        {"overlap forward", LOCAL, 0x10000, LOCAL, 0x10010, 64, 64, 48, 4, 1, 1},
+        {"overlap backward", LOCAL, 0x11010, LOCAL, 0x11000, 64, 64, 48, 4, 1, 1},
+        {"overlap a line down", LOCAL, 0x15000, LOCAL, 0x15040, 64, 64, 48, 4, 1, 1},
+        {"overlap with strides", MAIN, 0x12000, MAIN, 0x12003, 40, 50, 20, 5, 2, 2},
+        {"destination lines on one line", LOCAL, 0x13000, MAIN, 0x13000, 32, 0, 16, 4, 1, 1},
+        {"destination lines overlapping", MAIN, 0x14000, LOCAL, 0x14000, 40, 8, 16, 5, 1, 1},
+    };
+    for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        fill_all();
+        m2mf_expect(&cases[i]);
+        brr* r = make(0);
+        m2mf(r, 1, &cases[i]);
+        check_all(cases[i].name);
+        brr_destroy(r);
+    }
+}
+
+/* Copies the renderer can't make leave memory as it is: a stride of 0 or 5, too much work, memory past what is
+ * mapped, a 4 GB wrap, a line length of 0, and an unknown DMA. */
+static void test_nv0039_refused(void)
+{
+    static const copy_case ok = {"", LOCAL, 0x1000, MAIN, 0x8000, 64, 80, 48, 5, 1, 1};
+    static const copy_case bad[] = {
+        {"stride 0", LOCAL, 0x1000, MAIN, 0x8000, 64, 80, 48, 5, 0, 1},
+        {"stride 5", LOCAL, 0x1000, MAIN, 0x8000, 64, 80, 48, 5, 1, 5},
+        {"over 64 MB of work", LOCAL, 0x1000, MAIN, 0x8000, 0, 0, 0x10000, 0x401, 1, 1},
+        {"past mapped memory", LOCAL, MEM_SIZE - 16, MAIN, 0x8000, 64, 80, 48, 1, 1, 1},
+        {"4 GB wrap", LOCAL, 0xFFFFFFF0u, MAIN, 0x8000, 64, 80, 48, 1, 1, 1},
+        {"line length 0", LOCAL, 0x1000, MAIN, 0x8000, 64, 80, 0, 5, 1, 1},
+    };
+    for (uint32_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        fill_all();
+        brr* r = make(0);
+        m2mf(r, 1, &bad[i]);
+        check_all(bad[i].name);
+        brr_destroy(r);
+    }
+    fill_all();
+    brr* r = make(0);
+    m2mf(r, 1, &ok);
+    memcpy(g_expect, g_mem, sizeof g_expect);
+    method(r, (1u << 13) | 0x0184, 0x66604200u); /* a DMA object that is not memory */
+    method(r, (1u << 13) | 0x0328, 0);
+    check_all("unknown DMA");
+    brr_destroy(r);
+}
+
+/* SET_OBJECT moves NV0039 to another subchannel, or puts the 3D engine on subchannel 1: then a clear sent there
+ * reaches the 3D engine, and NV0039's methods there copy nothing. An unknown object's methods do nothing. */
+static void test_nv0039_bindings(void)
+{
+    static const copy_case c = {"", LOCAL, 0x1000, MAIN, 0x8000, 64, 80, 48, 5, 1, 1};
+    fill_all();
+    m2mf_expect(&c);
+    brr* r = make(0);
+    method(r, (2u << 13), 0x31337303u);
+    m2mf(r, 2, &c);
+    check_all("NV0039 bound to subchannel 2");
+    brr_destroy(r);
+
+    const uint32_t off = 0x40000, col = 0xFF2040C0u;
+    fill_all();
+    fill_value(g_expect[MAIN] + off, 16 * 16, col);
+    r = make(0);
+    method(r, (1u << 13), 0x31337000u);
+    m2mf(r, 1, &c);
+    g_sub = 1;
+    surface(r, 8, MAIN, off, 64, 16, 16);
+    clear(r, col);
+    g_sub = 0;
+    label(r);
+    check_all("the 3D engine bound to subchannel 1");
+    brr_destroy(r);
+
+    fill_all();
+    r = make(0);
+    method(r, (1u << 13), 0x12345678u);
+    m2mf(r, 1, &c);
+    check_all("an unknown object on subchannel 1");
+    brr_destroy(r);
+}
+
+/* A copy out of a render target sees what the GPU drew there. One into a target lands in the target too, so a later
+ * write-back keeps it, and the target's bytes that the copy skips or doesn't reach keep what the GPU drew. */
+static void test_nv0039_targets(void)
+{
+    const uint32_t off = 0x40000, pitch = 256, w = 64, h = 16, c = 0xFF336699u, c2 = 0xFF00FF00u;
+    const copy_case out = {"out of a target", LOCAL, off + 2 * pitch + 8, MAIN, 0x50000, 256, 128, 100, 3, 1, 1};
+    fill_all();
+    fill_value(g_expect[LOCAL] + off, w * h, c);
+    m2mf_expect(&out);
+    brr* r = make(0);
+    surface(r, 8, LOCAL, off, pitch, w, h);
+    clear(r, c);
+    m2mf(r, 1, &out);
+    check_all(out.name);
+    brr_destroy(r);
+
+    for (uint32_t fout = 1; fout <= 2; fout++) {
+        const copy_case in = {fout == 1 ? "into a target" : "into a target, every other byte",
+                              MAIN, 0x70000, LOCAL, off + 3 * pitch + 9, 64, (int32_t)pitch, 23, 4, 1, fout};
+        fill_all();
+        fill_value(g_expect[LOCAL] + off, w * h, c);
+        m2mf_expect(&in);
+        fill_value(g_expect[LOCAL] + off, 8, c2);
+        r = make(1);
+        surface(r, 8, LOCAL, off, pitch, w, h);
+        clear(r, c);
+        m2mf(r, 1, &in);
+        scissor(r, 0, 0, 8, 1);
+        clear(r, c2);
+        label(r);
+        check_all(in.name);
+        /* The flip shows the target straight from the GPU, and the watch says nothing wrote its memory. */
+        const uint32_t got = frame_pixel(r, off, pitch, w, h, 4, 3);
+        const uint32_t want = mem_rgb(g_expect[LOCAL] + off + 3 * pitch + 16);
+        CHECK(got == want, "%s: the target shows %06X at (4, 3), expected %06X", in.name, got, want);
+        brr_destroy(r);
+    }
+}
+
 int main(void)
 {
     test_layouts();
@@ -1031,6 +1221,10 @@ int main(void)
     test_swizzled_alias();
     test_swizzled_display();
     test_swizzled_game_write();
+    test_nv0039_copies();
+    test_nv0039_refused();
+    test_nv0039_bindings();
+    test_nv0039_targets();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
