@@ -4,11 +4,13 @@
  *
  * Checks loading a new target from guest memory, each colour format's layout there, write-back at a label and before
  * the walker's CPU copies, the walker's own writes, game writes found by comparing memory or by a page-write watch,
- * a surface of another format over a target, and a display buffer that only guest memory holds. Expected bytes come
- * from each case's own numbers.
+ * a surface of another format over a target, a display buffer that only guest memory holds, NV0039 copies, and
+ * targets and copies over tiles in main memory. Expected bytes come from each case's own numbers; under a tile, from
+ * ps3recomp's tile formula.
  */
 #include "brr/brr.h"
 #include "brr/capture.h"
+#include "rsx_tiling.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1273,6 +1275,341 @@ static void test_nv0039_capture(void)
     CHECK(done && reads == 2, "the copy recorded %d reads, expected its source and destination", reads);
 }
 
+/* ---- tiled main memory ------------------------------------------------------------------------------------- */
+
+#define TILE_OFF  0x80000u
+#define TILE_SIZE 0x40000u
+
+static void tile(brr* r, uint32_t index, uint32_t loc, uint32_t off, uint32_t size, uint32_t pitch, uint32_t bank)
+{
+    brr_hooks(r)->tile(brr_hooks(r)->user, index, loc, off, size, pitch, bank);
+}
+
+/* Where byte `o` of main memory lies under tile `t`: ps3recomp's formula, which matches a PS3 dump (docs/plan.md). */
+static uint32_t tplace(const rsx_tile* t, uint32_t o)
+{
+    if (!t || !t->size || o - t->offset >= t->size) return o;
+    const uint32_t a = rsx_tile_address(t, o);
+    CHECK(a != RSX_TILE_NO_ADDRESS, "the test reaches byte %X, which tile %X+%X has no place for", o, t->offset,
+          t->size);
+    return a;
+}
+
+/* An A8R8G8B8 pixel at byte `o` of the RSX's view of `loc`, in `mem`, through tile `t` in main memory. */
+static void put_view(uint8_t (*mem)[MEM_SIZE], uint32_t loc, const rsx_tile* t, uint32_t o, uint32_t argb)
+{
+    for (uint32_t i = 0; i < 4; i++)
+        mem[loc][loc == MAIN ? tplace(t, o + i) : o + i] = (uint8_t)(argb >> (24 - 8 * i));
+}
+
+/* Pixels [x0, x1) x [y0, y1) of a w-wide A8R8G8B8 surface at main `off` set to `argb` in g_expect, through `t`. */
+static void expect_rect(const rsx_tile* t, uint32_t off, uint32_t pitch, uint32_t x0, uint32_t y0, uint32_t x1,
+                        uint32_t y1, uint32_t argb)
+{
+    for (uint32_t y = y0; y < y1; y++)
+        for (uint32_t x = x0; x < x1; x++) put_view(g_expect, MAIN, t, off + y * pitch + x * 4, argb);
+}
+
+/* A tiled colour target over random bytes, cleared in its top rows and in a block across its first band of 64 rows:
+ * the cleared pixels go back to their places under the tile, and every other byte of both memories stays. */
+static void tiled_case(uint32_t pitch, uint32_t size, uint32_t bank, uint32_t w, uint32_t h)
+{
+    const rsx_tile t = {TILE_OFF, size, pitch, bank};
+    const uint32_t c = 0x11223344u, bx = w - 5, by = h > 64 ? 60 : h - 4;
+    fill_all();
+    expect_rect(&t, TILE_OFF, pitch, 0, 0, w, 3, c);
+    expect_rect(&t, TILE_OFF, pitch, bx, by, w, h, c);
+    brr* r = make(0);
+    tile(r, 0, MAIN, TILE_OFF, size, pitch, bank);
+    surface(r, 8, MAIN, TILE_OFF, pitch, w, h);
+    scissor(r, 0, 0, w, 3);
+    clear(r, c);
+    scissor(r, bx, by, w - bx, h - by);
+    clear(r, c);
+    label(r);
+    char what[64];
+    snprintf(what, sizeof what, "tiled target, pitch %u, bank %u", pitch, bank);
+    check_all(what);
+    brr_destroy(r);
+}
+
+static void test_tiled_layouts(void)
+{
+    tiled_case(8192, 0x80000, 0, 64, 64); /* the pitch of the PS3 dump: one band fills the tile */
+    tiled_case(2048, TILE_SIZE, 1, 64, 80);
+    tiled_case(4096, TILE_SIZE, 3, 32, 40);
+    tiled_case(768, TILE_SIZE, 2, 96, 100); /* an odd multiple of 256 bytes: the banks go by block */
+}
+
+/* The A8R8G8B8 frame a flip of `loc` `off` shows, w x h, or NULL; free it with brr_free. */
+static uint8_t* frame_of(brr* r, uint32_t loc, uint32_t off, uint32_t pitch, uint32_t w, uint32_t h)
+{
+    brr_hooks(r)->display_buffer(brr_hooks(r)->user, 0, loc, off, pitch, w, h);
+    brr_hooks(r)->flip(brr_hooks(r)->user, 0);
+    uint32_t fw = 0, fh = 0;
+    uint8_t* rgba = NULL;
+    if (brr_read_frame(r, &fw, &fh, &rgba) != 0) return NULL;
+    if (fw == w && fh == h) return rgba;
+    brr_free(rgba);
+    return NULL;
+}
+
+/* A tiled target loads from memory through the tile: the frame shows each pixel from its place under it. */
+static void test_tiled_load(void)
+{
+    const uint32_t pitch = 2048, w = 64, h = 80;
+    const rsx_tile t = {TILE_OFF, TILE_SIZE, pitch, 1};
+    fill_all();
+    brr* r = make(0);
+    tile(r, 0, MAIN, TILE_OFF, TILE_SIZE, pitch, 1);
+    surface(r, 8, MAIN, TILE_OFF, pitch, w, h);
+    scissor(r, 0, 0, 1, 1);
+    clear(r, 0xFF000000u); /* binds the target, which loads */
+    uint8_t* rgba = frame_of(r, MAIN, TILE_OFF, pitch, w, h);
+    CHECK(rgba != NULL, "no frame of the tiled target");
+    for (uint32_t y = 0; rgba && y < h; y++)
+        for (uint32_t x = y ? 0 : 1; x < w; x++) {
+            uint8_t px[4];
+            for (uint32_t i = 0; i < 4; i++) px[i] = g_mem[MAIN][tplace(&t, TILE_OFF + y * pitch + x * 4 + i)];
+            const uint8_t* f = rgba + ((size_t)y * w + x) * 4;
+            const uint32_t got = ((uint32_t)f[0] << 16) | ((uint32_t)f[1] << 8) | f[2];
+            if (got != mem_rgb(px)) {
+                CHECK(0, "tiled target: pixel (%u, %u) shows %06X, expected %06X", x, y, got, mem_rgb(px));
+                y = h;
+                break;
+            }
+        }
+    brr_free(rgba);
+    brr_destroy(r);
+}
+
+/* The walker writes a rectangle across the first band's end into a cleared tiled target, through the tile: the
+ * target takes the written pixels, and at the label everything goes back in its place. */
+static void test_tiled_walker_write(void)
+{
+    const uint32_t pitch = 2048, w = 64, h = 80, c = 0x55667788u;
+    const rsx_tile t = {TILE_OFF, TILE_SIZE, pitch, 1};
+    fill_all();
+    expect_rect(&t, TILE_OFF, pitch, 0, 0, w, h, c);
+    brr* r = make(0);
+    tile(r, 0, MAIN, TILE_OFF, TILE_SIZE, pitch, 1);
+    surface(r, 8, MAIN, TILE_OFF, pitch, w, h);
+    clear(r, c);
+    for (uint32_t y = 62; y < 65; y++)
+        for (uint32_t x = 10; x < 15; x++) {
+            uint8_t px[4];
+            fill(px, 4);
+            const uint32_t v = ((uint32_t)px[0] << 24) | ((uint32_t)px[1] << 16) | ((uint32_t)px[2] << 8) | px[3];
+            put_view(g_mem, MAIN, &t, TILE_OFF + y * pitch + x * 4, v);
+            put_view(g_expect, MAIN, &t, TILE_OFF + y * pitch + x * 4, v);
+        }
+    cpu_wrote(r, MAIN, TILE_OFF + 62 * pitch + 40, pitch, 20, 3);
+    label(r);
+    check_all("walker write into a tiled target");
+    brr_destroy(r);
+}
+
+/* A target drawn under a tile goes back through it when the tile is unbound, and the next one there is linear; a
+ * linear target drawn before a tile is bound goes back as it lies, and the next one there goes through the tile. */
+static void test_tile_change(void)
+{
+    const uint32_t pitch = 2048, w = 64, h = 80, c1 = 0x10203040u, c2 = 0x50607080u;
+    const rsx_tile t = {TILE_OFF, TILE_SIZE, pitch, 1};
+    for (int bind_first = 1; bind_first >= 0; bind_first--) {
+        fill_all();
+        expect_rect(bind_first ? &t : NULL, TILE_OFF, pitch, 0, 0, w, 2, c1);
+        expect_rect(bind_first ? NULL : &t, TILE_OFF, pitch, 0, 4, w, 6, c2);
+        brr* r = make(0);
+        if (bind_first) tile(r, 0, MAIN, TILE_OFF, TILE_SIZE, pitch, 1);
+        surface(r, 8, MAIN, TILE_OFF, pitch, w, h);
+        scissor(r, 0, 0, w, 2);
+        clear(r, c1);
+        if (bind_first) tile(r, 0, MAIN, 0, 0, 0, 0);
+        else tile(r, 0, MAIN, TILE_OFF, TILE_SIZE, pitch, 1);
+        scissor(r, 0, 4, w, 2);
+        clear(r, c2);
+        label(r);
+        check_all(bind_first ? "a tile unbound under a target" : "a tile bound under a target");
+        brr_destroy(r);
+    }
+}
+
+/* A tile bound over a drawn linear target while the walker writes there: the walker wrote through the new tile
+ * before the change was taken, so its bytes stay over the target's, which go back as they lay. The target's rows
+ * fill the pitch, so the places the walker wrote are the target's too. */
+static void test_tile_change_during_write(void)
+{
+    const uint32_t pitch = 2048, w = 512, h = 80, c = 0x31415926u;
+    const rsx_tile t = {TILE_OFF, TILE_SIZE, pitch, 1};
+    fill_all();
+    expect_rect(NULL, TILE_OFF, pitch, 0, 0, w, h, c);
+    brr* r = make(0);
+    surface(r, 8, MAIN, TILE_OFF, pitch, w, h);
+    clear(r, c);
+    tile(r, 0, MAIN, TILE_OFF, TILE_SIZE, pitch, 1);
+    for (uint32_t y = 62; y < 65; y++)
+        for (uint32_t x = 10; x < 15; x++) {
+            uint8_t px[4];
+            fill(px, 4);
+            const uint32_t v = ((uint32_t)px[0] << 24) | ((uint32_t)px[1] << 16) | ((uint32_t)px[2] << 8) | px[3];
+            put_view(g_mem, MAIN, &t, TILE_OFF + y * pitch + x * 4, v);
+            put_view(g_expect, MAIN, &t, TILE_OFF + y * pitch + x * 4, v);
+        }
+    cpu_wrote(r, MAIN, TILE_OFF + 62 * pitch + 40, pitch, 20, 3);
+    label(r);
+    check_all("a tile bound while the walker writes");
+    brr_destroy(r);
+}
+
+/* A tiled R5G6B5 target rebound in place as A8R8G8B8, half as wide, with as many bytes a row: the new surface is drawn
+ * through the tile, though the old target's width in the new format would overlap its rows. */
+static void test_tiled_format_change(void)
+{
+    const uint32_t pitch = 2048, c = 0x0F1E2D3Cu;
+    const rsx_tile t = {TILE_OFF, TILE_SIZE, pitch, 1};
+    fill_all();
+    expect_rect(&t, TILE_OFF, pitch, 0, 0, 512, 64, c);
+    brr* r = make(0);
+    tile(r, 0, MAIN, TILE_OFF, TILE_SIZE, pitch, 1);
+    surface(r, 3, MAIN, TILE_OFF, pitch, 1024, 64); /* R5G6B5 */
+    clear(r, 0xFF00FF00u);
+    surface(r, 8, MAIN, TILE_OFF, pitch, 512, 64);
+    clear(r, c);
+    label(r);
+    check_all("a tiled target rebound with wider pixels");
+    brr_destroy(r);
+}
+
+/* Tiles libgcm does not take, and tiles over local memory, leave the memory linear. */
+static void test_tiles_refused(void)
+{
+    static const struct {
+        const char* name;
+        uint32_t loc, off, size, pitch;
+    } cases[] = {
+        /* 16 KB aligned, so the formula alone would take it; it starts before the cleared rows */
+        {"an offset not a multiple of 64 KB", MAIN, TILE_OFF - 0xC000, TILE_SIZE, 2048},
+        {"a size not a multiple of 64 KB", MAIN, TILE_OFF, TILE_SIZE - 0x1000, 2048},
+        {"a pitch cellGcmSetTile does not take", MAIN, TILE_OFF, TILE_SIZE, 0x900},
+        {"past 4 GB", MAIN, 0xFFFF0000u, 0x20000, 2048},
+        {"ending within a band of 4 GB", MAIN, TILE_OFF, 0u - TILE_OFF, 2048},
+        {"over local memory", LOCAL, TILE_OFF, TILE_SIZE, 2048},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const uint32_t loc = cases[i].loc;
+        fill_all();
+        for (uint32_t y = 0; y < 2; y++)
+            for (uint32_t x = 0; x < 64; x++) put_view(g_expect, loc, NULL, TILE_OFF + y * 2048 + x * 4, 0x0A0B0C0Du);
+        brr* r = make(0);
+        tile(r, 3, loc, cases[i].off, cases[i].size, cases[i].pitch, 0);
+        surface(r, 8, loc, TILE_OFF, 2048, 64, 80);
+        scissor(r, 0, 0, 64, 2);
+        clear(r, 0x0A0B0C0Du);
+        label(r);
+        cpu_read(r, loc, TILE_OFF, 2048, 2048, 80); /* a local target goes back here */
+        check_all(cases[i].name);
+        brr_destroy(r);
+    }
+}
+
+/* The copy in g_expect as the RSX sees memory, through `t` in main memory. */
+static void m2mf_expect_tiled(const copy_case* c, const rsx_tile* t)
+{
+    uint8_t* tmp = (uint8_t*)malloc((size_t)c->len * c->rows);
+    for (int pass = 0; pass < 2; pass++)
+        for (uint32_t y = 0; y < c->rows; y++)
+            for (uint32_t x = 0; x < c->len; x++) {
+                uint8_t* b = tmp + (size_t)y * c->len + x;
+                if (!pass) {
+                    const uint32_t o = (uint32_t)(c->in + (int64_t)y * c->pin + (int64_t)x * c->fin);
+                    *b = g_expect[c->lin][c->lin == MAIN ? tplace(t, o) : o];
+                } else {
+                    const uint32_t o = (uint32_t)(c->out + (int64_t)y * c->pout + (int64_t)x * c->fout);
+                    g_expect[c->lout][c->lout == MAIN ? tplace(t, o) : o] = *b;
+                }
+            }
+    free(tmp);
+}
+
+/* NV0039 copies into, out of and within a tile, as the RSX sees memory, and one into a tiled target. */
+static void test_tiled_nv0039(void)
+{
+    const uint32_t p = 2048;
+    const rsx_tile t = {TILE_OFF, TILE_SIZE, p, 1};
+    static const copy_case cases[] = {
+        {"local to tiled", LOCAL, 0x1000, MAIN, TILE_OFF + 60 * 2048 + 32, 300, 2048, 200, 8, 1, 1},
+        {"tiled to local, every other byte", MAIN, TILE_OFF + 10 * 2048, LOCAL, 0x20000, 2048, 600, 100, 70, 2, 1},
+        {"tiled to tiled, a line down", MAIN, TILE_OFF + 5 * 2048, MAIN, TILE_OFF + 6 * 2048, 2048, 2048, 512, 10, 1,
+         1},
+        {"across the tile's end", LOCAL, 0x3000, MAIN, TILE_OFF + TILE_SIZE - 3 * 2048 + 100, 64, 2048, 64, 6, 1, 1},
+        {"lines upwards, every fourth byte", LOCAL, 0x5000, MAIN, TILE_OFF + 70 * 2048 + 8, 40, -2048, 30, 9, 1, 4},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        fill_all();
+        m2mf_expect_tiled(&cases[i], &t);
+        brr* r = make(0);
+        tile(r, 0, MAIN, TILE_OFF, TILE_SIZE, p, 1);
+        m2mf(r, 1, &cases[i]);
+        check_all(cases[i].name);
+        brr_destroy(r);
+    }
+    /* into a cleared tiled target: what the GPU drew goes back first, and the target takes the copied bytes */
+    const copy_case c = {"", LOCAL, 0x1000, MAIN, TILE_OFF + 62 * 2048 + 16, 256, 2048, 48, 4, 1, 1};
+    fill_all();
+    expect_rect(&t, TILE_OFF, p, 0, 0, 64, 80, 0x0F0E0D0Cu);
+    m2mf_expect_tiled(&c, &t);
+    brr* r = make(1);
+    tile(r, 0, MAIN, TILE_OFF, TILE_SIZE, p, 1);
+    surface(r, 8, MAIN, TILE_OFF, p, 64, 80);
+    clear(r, 0x0F0E0D0Cu);
+    m2mf(r, 1, &c);
+    label(r);
+    check_all("NV0039 into a tiled target");
+    brr_destroy(r);
+}
+
+/* A capture of a tiled target's load holds the tile, before the method that takes it, and every byte the target's
+ * pixels lie in under the tile. */
+static void test_tiled_capture(void)
+{
+    const char* path = "brr_memory_test_tiled.brrc";
+    const uint32_t pitch = 2048, w = 64, h = 80;
+    const rsx_tile t = {TILE_OFF, TILE_SIZE, pitch, 1};
+    fill_all();
+    g_capture = path;
+    brr* r = make(0);
+    g_capture = NULL;
+    tile(r, 0, MAIN, TILE_OFF, TILE_SIZE, pitch, 1);
+    surface(r, 8, MAIN, TILE_OFF, pitch, w, h);
+    scissor(r, 0, 0, 1, 1);
+    clear(r, 0xFF000000u);
+    brr_destroy(r);
+
+    static uint8_t seen[MEM_SIZE];
+    memset(seen, 0, sizeof seen);
+    brr_capture_reader rd;
+    brr_capture_record rec;
+    int tile_at = -1, first_method = -1, n = 0;
+    CHECK(brr_capture_read_open(&rd, path) == 0, "no capture at %s", path);
+    while (brr_capture_next(&rd, &rec) == 1) {
+        if (rec.type == BRR_REC_TILE && rec.nwords == 6 && rec.words[0] == 0 && rec.words[1] == MAIN &&
+            rec.words[2] == TILE_OFF && rec.words[3] == TILE_SIZE && rec.words[4] == pitch && rec.words[5] == 1)
+            tile_at = n;
+        if (rec.type == BRR_REC_METHOD && first_method < 0) first_method = n;
+        if (rec.type == BRR_REC_MEMORY && rec.words[0] == MAIN && (uint64_t)rec.words[1] + rec.nbytes <= MEM_SIZE)
+            memset(seen + rec.words[1], 1, rec.nbytes);
+        n++;
+    }
+    brr_capture_read_close(&rd);
+    remove(path);
+    CHECK(tile_at >= 0 && tile_at < first_method, "the tile is recorded at %d, the first method at %d", tile_at,
+          first_method);
+    uint32_t missing = 0;
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t b = 0; b < w * 4; b++) missing += !seen[tplace(&t, TILE_OFF + y * pitch + b)];
+    CHECK(!missing, "%u bytes of the tiled target are not in the capture", missing);
+}
+
 int main(void)
 {
     test_layouts();
@@ -1305,6 +1642,15 @@ int main(void)
     test_nv0039_bindings();
     test_nv0039_targets();
     test_nv0039_capture();
+    test_tiled_layouts();
+    test_tiled_load();
+    test_tiled_walker_write();
+    test_tile_change();
+    test_tile_change_during_write();
+    test_tiled_format_change();
+    test_tiles_refused();
+    test_tiled_nv0039();
+    test_tiled_capture();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

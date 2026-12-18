@@ -8,7 +8,9 @@
  * too, worked out from the scene's own numbers rather than drawn by the renderer; tests/golden holds those images.
  */
 #include "brr/capture.h"
+#include "brr/rsx_raw_hooks.h"
 #include "image.h"
+#include "rsx_tiling.h"
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -252,6 +254,78 @@ static void scene_m2mf_display(scene* s)
     flip(s, 0);
 }
 
+/* An A8R8G8B8 colour target in main memory. */
+static void main_surface(scene* s, uint32_t offset, uint32_t pitch, uint32_t w, uint32_t h)
+{
+    method(s, SURFACE_FORMAT, FMT_A8R8G8B8);
+    method(s, DMA_COLOR0, DMA_LOCAL | RSX_RAW_LOCATION_MAIN);
+    method(s, COLOR0_OFFSET, offset);
+    method(s, COLOR0_PITCH, pitch);
+    method(s, COLOR_TARGET, 1);
+    method(s, CLIP_H, w << 16);
+    method(s, CLIP_V, h << 16);
+}
+
+/* A colour target over a tile in main memory, 64x80 with rows 2048 bytes apart: the tile is recorded, then the tile's
+ * bytes with the target's pixels at their places under it (ps3recomp's formula, rsx_tiling.h), then a clear across
+ * the end of the first band of 64 rows. Replay takes the tile, loads the target through it, and the flip shows the
+ * pixels in order with the clear over them; one that ignores the tile shows them scrambled. */
+static void scene_tiled_target(scene* s)
+{
+    const uint32_t w = 64, h = 80, pitch = 2048, off = 0x00100000u, size = 0x40000u, bank = 1;
+    const rsx_tile t = {off, size, pitch, bank};
+    uint8_t* mem = (uint8_t*)calloc(size, 1);
+    if (!mem) return;
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            const uint32_t argb = 0xFF000000u | ((x * 4u) << 16) | ((y * 3u) << 8) | 0x80u;
+            for (uint32_t i = 0; i < 4; i++)
+                mem[rsx_tile_address(&t, off + y * pitch + x * 4 + i) - off] = (uint8_t)(argb >> (24 - 8 * i));
+            expect_rect(s, x, y, 1, 1, argb);
+        }
+    const uint32_t tile[6] = {0, RSX_RAW_LOCATION_MAIN, off, size, pitch, bank};
+    const uint32_t where[2] = {RSX_RAW_LOCATION_MAIN, off};
+    brr_capture_write(s->c, BRR_REC_TILE, tile, 6, NULL, 0);
+    brr_capture_write(s->c, BRR_REC_MEMORY, where, 2, mem, size);
+    free(mem);
+    main_surface(s, off, pitch, w, h);
+    scissor(s, 8, 60, 16, 10);
+    clear(s, 0xFF2040C0u);
+    expect_rect(s, 8, 60, 16, 10, 0xFF2040C0u);
+    const uint32_t disp[6] = {0, RSX_RAW_LOCATION_MAIN, off, pitch, w, h};
+    brr_capture_write(s->c, BRR_REC_DISPLAY_BUFFER, disp, 6, NULL, 0);
+    flip(s, 0);
+}
+
+/* A linear target cleared red, then a tile bound over it, recorded where it was taken, then the game's green in that
+ * memory, read when the target is next bound, and a blue clear: the frame is green with the blue over it. The red
+ * went back to memory when the tile was taken, before the green; replay that took the tile at the next method instead
+ * would put the red back over the green. Green fills the tile, so where its bytes lie doesn't matter. */
+static void scene_tile_after_draw(scene* s)
+{
+    const uint32_t w = 64, h = 80, pitch = 2048, off = 0x00100000u, size = 0x40000u;
+    uint8_t* mem = (uint8_t*)calloc(size, 1);
+    if (!mem) return;
+    const uint32_t where[2] = {RSX_RAW_LOCATION_MAIN, off};
+    brr_capture_write(s->c, BRR_REC_MEMORY, where, 2, mem, size);
+    main_surface(s, off, pitch, w, h);
+    scissor(s, 0, 0, w, h);
+    clear(s, 0xFFFF0000u);
+    const uint32_t tile[6] = {0, RSX_RAW_LOCATION_MAIN, off, size, pitch, 1};
+    brr_capture_write(s->c, BRR_REC_TILE, tile, 6, NULL, 0);
+    for (uint32_t i = 0; i < size; i++) mem[i] = (i & 1u) ? 0x00 : 0xFF; /* A8R8G8B8 FF00FF00 */
+    brr_capture_write(s->c, BRR_REC_MEMORY, where, 2, mem, size);
+    free(mem);
+    main_surface(s, off, pitch, w, h);
+    scissor(s, 8, 8, 16, 16);
+    clear(s, 0xFF0000FFu);
+    expect_rect(s, 0, 0, w, h, 0xFF00FF00u);
+    expect_rect(s, 8, 8, 16, 16, 0xFF0000FFu);
+    const uint32_t disp[6] = {0, RSX_RAW_LOCATION_MAIN, off, pitch, w, h};
+    brr_capture_write(s->c, BRR_REC_DISPLAY_BUFFER, disp, 6, NULL, 0);
+    flip(s, 0);
+}
+
 /* A display pitch so large that pitch * (rows - 1) wraps in 32 bits: the frame must come out black, not read past the
  * four bytes the capture holds. */
 static void scene_bad_pitch(scene* s)
@@ -326,6 +400,8 @@ static const scene_def k_scenes[] = {
     {"bad_pitch", scene_bad_pitch, 1, 3},
     {"flip_then_write", scene_flip_then_write, 64, 32},
     {"m2mf_display", scene_m2mf_display, 64, 32},
+    {"tiled_target", scene_tiled_target, 64, 80},
+    {"tile_after_draw", scene_tile_after_draw, 64, 80},
 };
 
 int main(int argc, char** argv)

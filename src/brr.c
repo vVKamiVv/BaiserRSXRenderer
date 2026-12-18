@@ -10,6 +10,7 @@
 #include "brr/brr.h"
 #include "brr/capture.h"
 #include "rsx_dispatch.h"
+#include "rsx_tiling.h"
 #include "shaders/shaders.h"
 #include "surface.h"
 
@@ -74,11 +75,19 @@ typedef struct target {
     int known;
     uint64_t epoch; /* the page-write watch's epoch for that look, or 0 */
     int stale;      /* something may have written the memory since the look, whatever the epoch says */
-    /* A swizzled target (SURFACE_FORMAT type 2) has `lin`, its guest memory with the rows in order, which target_mem
-     * fills, and the index bits that hold x and y (brr_swizzle_masks). Its pitch is its row size: rows are packed. */
+    /* How its pixels lie in guest memory, TL_*. A swizzled target and a tiled one have `lin`: their rows as the RSX
+     * sees them, in order and `pitch` apart, which target_mem fills. A swizzled target also has the index bits that
+     * hold x and y (brr_swizzle_masks); its pitch is its row size: rows are packed. */
+    uint8_t layout;
     uint8_t* lin;
     uint32_t swz_x, swz_y;
 } target;
+
+enum {
+    TL_LINEAR,   /* rows `pitch` apart */
+    TL_SWIZZLED, /* SURFACE_FORMAT type 2: pixels in 2D Morton order */
+    TL_TILED     /* rows `pitch` apart as the RSX sees them, over a tile in main memory (rsx_tiling.h) */
+};
 
 typedef struct display_buffer {
     uint32_t set, location, offset, pitch, width, height;
@@ -116,6 +125,7 @@ struct brr {
 
     target targets[BRR_MAX_TARGETS];
     uint32_t ntargets;
+    rsx_tile tiles[RSX_TILE_COUNT]; /* the bound tiles over main memory, by index; size 0 when unbound */
 
     /* The frame of the last flip, display-buffer sized. */
     SDL_GPUTexture* front;
@@ -128,6 +138,11 @@ struct brr {
     uint32_t flip_queue[BRR_MAX_FLIPS];
     uint32_t nflips_queued;
     SDL_AtomicInt flips_pending;
+    /* Tile changes, which come from guest threads: each changed tile's hook arguments, index first, and a bit per
+     * changed tile. take_tiles applies them to `tiles` on the render thread. */
+    uint32_t tile_queue[RSX_TILE_COUNT][6];
+    uint32_t tiles_queued;
+    SDL_AtomicInt tiles_pending;
 
     brr_capture* cap; /* written under `lock` */
 
@@ -294,18 +309,6 @@ static uint8_t* guest_at(brr* r, uint32_t location, uint32_t offset, uint32_t si
     return r->guest ? r->guest(r->guest_user, location, offset, size) : NULL;
 }
 
-/* Pixels [x0, x1) of row y between a swizzled target's guest memory `g` and its rows in `lin`: into `lin` when `in`. */
-static void swz_row(const target* t, uint8_t* g, uint32_t y, uint32_t x0, uint32_t x1, int in)
-{
-    const uint32_t bpp = t->fmt->bpp, mx = t->swz_x, sy = brr_deposit(y, t->swz_y);
-    uint8_t* row = t->lin + (size_t)y * row_bytes(t);
-    for (uint32_t x = x0, sx = brr_deposit(x0, mx); x < x1; x++, sx = ((sx | ~mx) + 1u) & mx) {
-        uint8_t* p = g + (size_t)(sx | sy) * bpp;
-        if (in) memcpy(row + (size_t)x * bpp, p, bpp);
-        else memcpy(p, row + (size_t)x * bpp, bpp);
-    }
-}
-
 /* Whether the target's rows fit in guest memory's 4 GB without overlapping. */
 static int target_fits(const target* t)
 {
@@ -313,37 +316,137 @@ static int target_fits(const target* t)
     return t->pitch >= row_bytes(t) && span <= 0xFFFFFFFFu && (uint64_t)t->offset + span <= 0x100000000ull;
 }
 
+/* ---- tiled main memory --------------------------------------------------------------------------------------- */
+
+/* A bound tile over main memory lays out the RSX's view of that memory in bands of 64 rows (rsx_tiling.h). Every RSX
+ * client, render targets and NV0039 included, reads and writes that memory through the tile, while the CPU and SPUs
+ * see the bytes where they lie. Tiles over local memory change nothing the CPU sees, and are not kept. */
+
+/* The tile over byte `offset` of `location`, or NULL. */
+static const rsx_tile* tile_at(const brr* r, uint32_t location, uint32_t offset)
+{
+    if (location != RSX_RAW_LOCATION_MAIN) return NULL;
+    for (uint32_t i = 0; i < RSX_TILE_COUNT; i++)
+        if (r->tiles[i].size && offset - r->tiles[i].offset < r->tiles[i].size) return &r->tiles[i];
+    return NULL;
+}
+
+/* Whether [offset, offset + size) of `location` touches a tile. */
+static int touches_tile(const brr* r, uint32_t location, uint32_t offset, uint64_t size)
+{
+    for (uint32_t i = 0; location == RSX_RAW_LOCATION_MAIN && i < RSX_TILE_COUNT; i++) {
+        const rsx_tile* t = &r->tiles[i];
+        if (t->size && t->offset < (uint64_t)offset + size && offset < (uint64_t)t->offset + t->size) return 1;
+    }
+    return 0;
+}
+
+/* The guest bytes [*lo, *lo + *len) that hold the RSX's view of [offset, offset + size): the range itself, widened
+ * over each tile it touches to whole bands of 64 rows, rounded out to the 64 KB groups whose four 16 KB blocks the
+ * banks interleave, as in ps3recomp's rsx_tiling_footprint. 0 when they don't fit in 4 GB. */
+static int tile_window(const brr* r, uint32_t location, uint32_t offset, uint64_t size, uint32_t* lo, uint32_t* len)
+{
+    uint64_t l = offset, h = (uint64_t)offset + size;
+    for (uint32_t i = 0; location == RSX_RAW_LOCATION_MAIN && i < RSX_TILE_COUNT; i++) {
+        const rsx_tile* t = &r->tiles[i];
+        const uint64_t t0 = t->offset, t1 = t0 + t->size, band = 64ull * t->pitch;
+        if (!t->size || t0 >= (uint64_t)offset + size || offset >= t1) continue;
+        const uint64_t a = offset > t0 ? offset : t0, b = (uint64_t)offset + size < t1 ? (uint64_t)offset + size : t1;
+        const uint64_t fl = (t0 + (a - t0) / band * band) & ~0xFFFFull;
+        const uint64_t fh = (t0 + (b - t0 + band - 1u) / band * band + 0xFFFFu) & ~0xFFFFull;
+        if ((fl > t0 ? fl : t0) < l) l = fl > t0 ? fl : t0;
+        if ((fh < t1 ? fh : t1) > h) h = fh < t1 ? fh : t1;
+    }
+    if (h - l > 0xFFFFFFFFu) return 0;
+    *lo = (uint32_t)l;
+    *len = (uint32_t)(h - l);
+    return 1;
+}
+
+/* Bytes [offset, offset + n) of the RSX's view of `location` between `buf` and guest memory `g`, which holds the
+ * guest bytes [lo, lo + len): into `buf` when `in`. A tile keeps each 32 aligned bytes together. A byte whose place
+ * the window doesn't hold reads as 0 and is not written. */
+static void view_copy(const brr* r, uint32_t location, uint8_t* g, uint32_t lo, uint32_t len, uint32_t offset,
+                      uint8_t* buf, uint32_t n, int in)
+{
+    for (uint64_t pos = offset, end = (uint64_t)offset + n; pos < end;) {
+        const uint32_t run = (uint32_t)SDL_min(32u - (pos & 31u), end - pos);
+        const rsx_tile* t = tile_at(r, location, (uint32_t)pos);
+        const uint32_t a = t ? rsx_tile_address(t, (uint32_t)pos) : (uint32_t)pos;
+        uint8_t* b = buf + (pos - offset);
+        if ((!t || a != RSX_TILE_NO_ADDRESS) && a - lo < len && run <= len - (a - lo)) {
+            if (in) memcpy(b, g + (a - lo), run);
+            else memcpy(g + (a - lo), b, run);
+        } else if (in) {
+            memset(b, 0, run);
+        }
+        pos += run;
+    }
+}
+
+/* The guest bytes [*lo, *lo + *len) the target's pixels lie in; 0 when its rows don't fit in 4 GB. */
+static int target_window(const brr* r, const target* t, uint32_t* lo, uint32_t* len)
+{
+    if (!target_fits(t)) return 0;
+    if (t->layout == TL_TILED) return tile_window(r, t->location, t->offset, target_span(t), lo, len);
+    *lo = t->offset;
+    *len = (uint32_t)target_span(t);
+    return 1;
+}
+
+/* Pixels [x0, x1) of row y between a swizzled or tiled target's guest memory `g`, which holds the guest bytes
+ * [lo, lo + len) of target_window, and its rows in `lin`: into `lin` when `in`. */
+static void layout_row(const brr* r, const target* t, uint8_t* g, uint32_t lo, uint32_t len, uint32_t y, uint32_t x0,
+                       uint32_t x1, int in)
+{
+    const uint32_t bpp = t->fmt->bpp;
+    uint8_t* row = t->lin + (size_t)y * t->pitch;
+    if (t->layout == TL_TILED) {
+        view_copy(r, t->location, g, lo, len, t->offset + y * t->pitch + x0 * bpp, row + (size_t)x0 * bpp,
+                  (x1 - x0) * bpp, in);
+        return;
+    }
+    const uint32_t mx = t->swz_x, sy = brr_deposit(y, t->swz_y);
+    for (uint32_t x = x0, sx = brr_deposit(x0, mx); x < x1; x++, sx = ((sx | ~mx) + 1u) & mx) {
+        uint8_t* p = g + (size_t)(sx | sy) * bpp;
+        if (in) memcpy(row + (size_t)x * bpp, p, bpp);
+        else memcpy(p, row + (size_t)x * bpp, bpp);
+    }
+}
+
 /* Whether all of the target's guest memory is mapped, without reading it. */
 static int target_mapped(brr* r, const target* t)
 {
-    return target_fits(t) && guest_at(r, t->location, t->offset, (uint32_t)target_span(t), 0) != NULL;
+    uint32_t lo, len;
+    return target_window(r, t, &lo, &len) && guest_at(r, t->location, lo, len, 0) != NULL;
 }
 
 static uint8_t* target_mem(brr* r, const target* t, uint32_t y0, uint32_t rows, int look)
 {
     const uint32_t rb = row_bytes(t);
-    const uint64_t span = target_span(t);
     if (!rows || (uint64_t)y0 + rows > t->height || !target_fits(t)) return NULL;
     if (t->lin) {
-        /* The rows of a swizzled target are spread over all of its memory: they come out of it into `lin`. */
-        uint8_t* g = guest_at(r, t->location, t->offset, (uint32_t)span, look);
+        /* The rows of a swizzled or tiled target are spread over its memory: they come out of it into `lin`. */
+        uint32_t lo, len;
+        uint8_t* g = target_window(r, t, &lo, &len) ? guest_at(r, t->location, lo, len, look) : NULL;
         if (!g) return NULL;
-        for (uint32_t y = y0; y < y0 + rows; y++) swz_row(t, g, y, 0, t->width, 1);
-        return t->lin + (size_t)y0 * rb;
+        for (uint32_t y = y0; y < y0 + rows; y++) layout_row(r, t, g, lo, len, y, 0, t->width, 1);
+        return t->lin + (size_t)y0 * t->pitch;
     }
     return guest_at(r, t->location, t->offset + y0 * t->pitch, (uint32_t)span_of(t->pitch, rb, rows), look);
 }
 
 static uint64_t watch_target(brr* r, const target* t)
 {
-    const uint64_t span = target_span(t);
-    return r->watch && span <= 0xFFFFFFFFu ? r->watch(r->guest_user, t->location, t->offset, (uint32_t)span) : 0;
+    uint32_t lo, len;
+    return r->watch && target_window(r, t, &lo, &len) ? r->watch(r->guest_user, t->location, lo, len) : 0;
 }
 
 static int target_clean(brr* r, const target* t)
 {
-    return t->epoch && r->clean_since &&
-           r->clean_since(r->guest_user, t->location, t->offset, (uint32_t)target_span(t), t->epoch);
+    uint32_t lo, len;
+    return t->epoch && r->clean_since && target_window(r, t, &lo, &len) &&
+           r->clean_since(r->guest_user, t->location, lo, len, t->epoch);
 }
 
 /* ---- depth targets ------------------------------------------------------------------------------------------ */
@@ -842,10 +945,11 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
         if (!tbs[i]) continue;
         target* t = ts[i];
         const uint32_t w = t->dx1 - t->dx0, h = t->dy1 - t->dy0, bpp = t->fmt->bpp, rb = row_bytes(t);
-        /* The drawn rows, from row dy0; a swizzled target's go into `lin`, then each drawn pixel to its place in
-         * guest memory. */
+        /* The drawn rows, from row dy0; a swizzled or tiled target's go into `lin`, then each drawn pixel to its place
+         * in guest memory. */
         uint8_t* mem = target_mem(r, t, t->dy0, t->dy1 - t->dy0, 0);
-        uint8_t* g = mem && t->lin ? guest_at(r, t->location, t->offset, (uint32_t)target_span(t), 0) : NULL;
+        uint32_t glo = 0, glen = 0;
+        uint8_t* g = mem && t->lin && target_window(r, t, &glo, &glen) ? guest_at(r, t->location, glo, glen, 0) : NULL;
         const uint8_t* src = (const uint8_t*)SDL_MapGPUTransferBuffer(r->dev, tbs[i], false);
         if (mem && src && (!t->lin || g)) {
             /* Only the pixels drawn in each row go back. A row that something else also wrote since the last look
@@ -860,7 +964,7 @@ static void write_back(brr* r, target* const* ts, uint32_t n)
                     zs_to_mem(t->fmt, src, w, h, first, m + (size_t)rs->x0 * bpp, rs->x1 - rs->x0);
                 else
                     brr_host_to_mem(t->fmt, src + first * bpp, m + (size_t)rs->x0 * bpp, rs->x1 - rs->x0);
-                if (g) swz_row(t, g, y, rs->x0, rs->x1, 0);
+                if (g) layout_row(r, t, g, glo, glen, y, rs->x0, rs->x1, 0);
                 if (other_wrote) t->stale = 1;
                 else if (t->known) rs->hash = brr_hash(m, rb);
                 rs->x0 = rs->x1 = 0;
@@ -929,6 +1033,32 @@ static target* find_target(brr* r, uint32_t location, uint32_t offset)
     return NULL;
 }
 
+/* The layout a surface of `rows` rows of `rbytes` bytes needs, into *layout: one whose rows touch a tile in main memory
+ * is held as the RSX sees them, so it is drawn only where its rows fit and their bytes are mapped, for its copy of
+ * them to be filled. 0 when it is not drawn, said once when `warn`. shortcut: a swizzled surface over a tile is not
+ * coded; nothing seen so far makes one. */
+static int surface_layout(brr* r, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t rbytes, uint32_t rows,
+                          int swz, uint8_t* layout, int warn)
+{
+    const uint64_t span = span_of(pitch, rbytes, rows);
+    uint32_t lo, len;
+    *layout = swz ? TL_SWIZZLED : TL_LINEAR;
+    if (!touches_tile(r, location, offset, span)) return 1;
+    if (swz) {
+        static int warned;
+        if (warn) warn_once(&warned, "a swizzled surface over a tile in main memory is not done; it is not drawn");
+        return 0;
+    }
+    if (pitch < rbytes || span > 0xFFFFFFFFu || (uint64_t)offset + span > 0x100000000ull ||
+        !tile_window(r, location, offset, span, &lo, &len) || !guest_at(r, location, lo, len, 0)) {
+        static int warned;
+        if (warn) warn_once(&warned, "a render target over a tile whose rows overlap or are not mapped is not drawn");
+        return 0;
+    }
+    *layout = TL_TILED;
+    return 1;
+}
+
 /* The target a surface names, at least w x h, checked against guest memory. A new one is loaded from guest memory.
  * A target of another format, pitch or layout at the same place, and any other target over its memory, is written
  * back and dropped first, so aliased surfaces meet in guest memory. A swizzled target (`swz`) is exactly w x h, both
@@ -944,10 +1074,18 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
         return NULL;
     }
     target* t = find_target(r, location, offset);
+    /* The layout it needs: a linear surface of the same format and pitch as the target there covers both sizes, unless
+     * the larger can't be drawn over a tile; then, and for any other surface, its own size. */
+    const int same = t && t->fmt == fmt && t->pitch == pitch;
+    uint8_t want = TL_LINEAR;
+    const int grows = same && !swz &&
+                      surface_layout(r, location, offset, pitch, SDL_max(w, t->width) * fmt->bpp,
+                                     SDL_max(h, t->height), 0, &want, 0);
+    if (!grows && !surface_layout(r, location, offset, pitch, w * fmt->bpp, h, swz, &want, 1)) return NULL;
     /* A depth target that grows goes the same way: SDL3 can't copy part of one depth texture into another. */
-    if (t && (t->fmt != fmt || t->pitch != pitch || !t->lin != !swz ||
-              (swz && (w != t->width || h != t->height)) || (fmt->zeta && (w > t->width || h > t->height)))) {
-        if (t->fmt == fmt && t->pitch == pitch && !swz && !t->lin) {
+    if (t && (!same || (!swz && !grows) || t->layout != want || (swz && (w != t->width || h != t->height)) ||
+              (fmt->zeta && (w > t->width || h > t->height)))) {
+        if (grows && t->layout == want) {
             /* It covers both sizes from now on, so sizes that take turns don't reload it at every clear. */
             w = SDL_max(w, t->width);
             h = SDL_max(h, t->height);
@@ -955,6 +1093,7 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
         write_back(r, &t, 1);
         drop_target(r, t);
         t = NULL;
+        if (!surface_layout(r, location, offset, pitch, w * fmt->bpp, h, swz, &want, 1)) return NULL;
     }
     const uint32_t nw = t ? SDL_max(w, t->width) : w, nh = t ? SDL_max(h, t->height) : h;
     flush_range(r, location, offset, span_of(pitch, nw * fmt->bpp, nh), 1, t);
@@ -966,10 +1105,11 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
         warn_once(&full, "more render targets than BRR_MAX_TARGETS; the extra ones are not drawn");
         return NULL;
     }
+    const uint64_t span = span_of(pitch, nw * fmt->bpp, nh); /* a tiled target's lies in mapped memory */
     SDL_GPUTexture* tex = new_texture(r, fmt->sdl, nw, nh);
     row_state* rows = tex ? (row_state*)calloc(nh, sizeof *rows) : NULL;
-    uint8_t* lin = rows && swz ? (uint8_t*)malloc((size_t)nw * nh * fmt->bpp) : NULL;
-    if (!rows || (swz && !lin)) {
+    uint8_t* lin = rows && want != TL_LINEAR ? (uint8_t*)malloc((size_t)span) : NULL;
+    if (!rows || (want != TL_LINEAR && !lin)) {
         fprintf(stderr, "[brr] render target %ux%u: %s\n", nw, nh, tex ? "out of memory" : SDL_GetError());
         if (tex) SDL_ReleaseGPUTexture(r->dev, tex);
         free(rows);
@@ -986,6 +1126,7 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
         t->rows = rows;
         t->width = nw;
         t->height = nh;
+        t->layout = want;
         t->lin = lin;
         if (swz)
             brr_swizzle_masks((uint32_t)SDL_MostSignificantBitIndex32(nw), (uint32_t)SDL_MostSignificantBitIndex32(nh),
@@ -1010,6 +1151,9 @@ static target* bind_target(brr* r, uint32_t location, uint32_t offset, uint32_t 
     spent(r, target_bytes(t));
     memcpy(rows, t->rows, oh * sizeof *rows); /* the drawn pixels stay drawn */
     free(t->rows);
+    free(t->lin); /* a tiled target's rows come out of memory again below, into the grown `lin` */
+    t->lin = lin;
+    t->layout = want;
     t->tex = tex;
     t->rows = rows;
     t->width = nw;
@@ -1054,7 +1198,7 @@ static void mark_drawn(target* t, uint32_t x0, uint32_t y0, uint32_t x1, uint32_
 typedef struct span_rect {
     uint32_t x0, x1, y0, y1;
     uint32_t uploads; /* rectangles uploaded so far for one write */
-    int read;         /* a swizzled target's rows are in `lin` for this write */
+    int read;         /* a swizzled or tiled target's rows are in `lin` for this write */
     int look;         /* record the reads: what was written came from outside the renderer */
 } span_rect;
 
@@ -1068,14 +1212,14 @@ typedef struct span_rect {
  * cap, earlier writes by something else elsewhere in the row are taken as seen. */
 static void upload_written(brr* r, target* t, span_rect* q)
 {
-    /* A swizzled target's written pixels lie anywhere in its rows: all of them come out of memory at the write's
-     * first rectangle, in one recorded read. */
+    /* A swizzled target's written pixels lie anywhere in its rows, and a tiled target's rows anywhere in its tile's
+     * bands: all of them come out of memory at the write's first rectangle, in one recorded read. */
     if (t->lin && !q->read) {
         if (!target_mem(r, t, 0, t->height, q->look)) return;
         q->read = 1;
     }
     const uint8_t* mem =
-        t->lin ? t->lin + (size_t)q->y0 * row_bytes(t) : target_mem(r, t, q->y0, q->y1 - q->y0, q->look);
+        t->lin ? t->lin + (size_t)q->y0 * t->pitch : target_mem(r, t, q->y0, q->y1 - q->y0, q->look);
     if (!mem) return;
     for (uint32_t y = q->y0; y < q->y1;) {
         q->uploads++;
@@ -1119,7 +1263,7 @@ static void written_rect(brr* r, target* t, span_rect* q, uint32_t x0, uint32_t 
 static void written_bytes(brr* r, target* t, uint64_t lo, uint64_t hi, span_rect* q)
 {
     const uint32_t rb = row_bytes(t), bpp = t->fmt->bpp;
-    if (t->lin) {
+    if (t->layout == TL_SWIZZLED) {
         /* The pixels of a swizzled target that one write reaches: an aligned run of 2^k of them is a rectangle on the
          * surface, so the write splits into at most two such runs per size. */
         for (uint64_t p = lo / bpp, p1 = (hi + bpp - 1) / bpp; p < p1;) {
@@ -1372,7 +1516,7 @@ static void take_flip(brr* r, uint32_t id)
         r->front_h = d.height;
     }
     target* t = find_target(r, d.location, d.offset);
-    if (t && !t->lin && t->pitch == d.pitch && t->width >= d.width && t->height >= d.height &&
+    if (t && t->layout != TL_SWIZZLED && t->pitch == d.pitch && t->width >= d.width && t->height >= d.height &&
         (t->fmt->rsx == 4 || t->fmt->rsx == 5 || t->fmt->rsx == 8)) {
         validate(r, t);
         blit(r, t->tex, 0, 0, d.width, d.height, r->front, 0, 0, d.width, d.height, SDL_GPU_LOADOP_LOAD,
@@ -1385,9 +1529,103 @@ static void take_flip(brr* r, uint32_t id)
     r->has_frame = 1;
 }
 
+/* Whether a drawn target over the old or new range of a tile in `changed` (bits) has bytes in guest [lo, lo + len),
+ * with the old tiles still in r->tiles: the write-back of a tile change could reach those bytes. */
+static int change_reaches(brr* r, const rsx_tile* next, uint32_t changed, uint32_t lo, uint32_t len)
+{
+    for (uint32_t i = 0; i < r->ntargets; i++) {
+        const target* t = &r->targets[i];
+        uint32_t tlo, tlen;
+        if (!t->dx1 || !target_window(r, t, &tlo, &tlen) || tlo >= (uint64_t)lo + len || lo >= (uint64_t)tlo + tlen)
+            continue;
+        for (uint32_t j = 0; j < RSX_TILE_COUNT; j++)
+            if ((changed >> j & 1u) && (overlaps(t, RSX_RAW_LOCATION_MAIN, r->tiles[j].offset, r->tiles[j].size) ||
+                                        overlaps(t, RSX_RAW_LOCATION_MAIN, next[j].offset, next[j].size)))
+                return 1;
+    }
+    return 0;
+}
+
+/* Tile changes queued by guest threads, taken on the render thread. The targets over each changed tile's old and new
+ * ranges go back to memory through the tiles as they were, and are dropped, so they come back through the new tiles
+ * when next used: from the change on, the RSX reads and writes those bytes through the new tiles. The SDK has a tile's
+ * offset and size be multiples of 64 KB (CELL_GCM_TILE_ALIGN_OFFSET and CELL_GCM_TILE_ALIGN_SIZE, as RPCS3's
+ * rpcs3/Emu/RSX/gcm_enums.h lists them, read for the values only) and its pitch one cellGcmSetTile takes
+ * (rsx_tiling.h). The tile's last band of 64 rows must also end below 4 GB, where the formula's block numbers fit. Any
+ * other tile is taken as unbound, though ps3recomp's walker takes it. A tile is recorded where it is taken, like a
+ * flip.
+ *
+ * `keep` is a walker write, {location, offset, pitch, row bytes, rows}, made before a change was taken: the walker
+ * wrote through the new tiles already, so its bytes stay over what the targets put back where those reach them. */
+static void take_tiles(brr* r, const uint32_t* keep)
+{
+    if (!SDL_GetAtomicInt(&r->tiles_pending)) return;
+    uint32_t q[RSX_TILE_COUNT][6], bits;
+    SDL_LockMutex(r->lock);
+    bits = r->tiles_queued;
+    memcpy(q, r->tile_queue, sizeof q);
+    r->tiles_queued = 0;
+    SDL_SetAtomicInt(&r->tiles_pending, 0);
+    SDL_UnlockMutex(r->lock);
+    rsx_tile next[RSX_TILE_COUNT];
+    memcpy(next, r->tiles, sizeof next);
+    for (uint32_t i = 0; i < RSX_TILE_COUNT; i++) {
+        if (!(bits >> i & 1u)) continue;
+        const uint32_t* a = q[i];
+        rsx_tile t = {a[2], a[3], a[4], a[5] & 3u};
+        if (a[1] != RSX_RAW_LOCATION_MAIN || !t.size || !t.pitch) {
+            t.size = 0;
+        } else if (((t.offset | t.size) & 0xFFFFu) || (uint64_t)t.offset + t.size + 64ull * t.pitch > 0x100000000ull ||
+                   rsx_tile_address(&t, t.offset) == RSX_TILE_NO_ADDRESS) {
+            static int warned;
+            warn_once(&warned, "a tile with an offset, size or pitch that libgcm does not take, or that ends within "
+                               "a band of 4 GB, is taken as unbound");
+            t.size = 0;
+        }
+        if (!t.size) t = (rsx_tile){0, 0, 0, 0};
+        next[i] = t;
+    }
+    rsx_tile old[RSX_TILE_COUNT];
+    memcpy(old, r->tiles, sizeof old);
+    uint32_t changed = 0;
+    for (uint32_t i = 0; i < RSX_TILE_COUNT; i++)
+        if ((bits >> i & 1u) && memcmp(&next[i], &old[i], sizeof next[i])) changed |= 1u << i;
+    uint8_t *kept = NULL, *kg = NULL;
+    uint32_t klo = 0, klen = 0;
+    const uint64_t kspan = keep ? span_of(keep[2], keep[3], keep[4]) : 0;
+    if (changed && keep && keep[0] == RSX_RAW_LOCATION_MAIN && keep[3] && keep[4] &&
+        (keep[2] >= keep[3] || keep[4] == 1) && (uint64_t)keep[1] + kspan <= 0x100000000ull) {
+        memcpy(r->tiles, next, sizeof next);
+        const int win = tile_window(r, keep[0], keep[1], kspan, &klo, &klen);
+        memcpy(r->tiles, old, sizeof old);
+        if (win && change_reaches(r, next, changed, klo, klen) && (kg = guest_at(r, keep[0], klo, klen, 0)) &&
+            (kept = (uint8_t*)malloc((size_t)keep[3] * keep[4]))) {
+            memcpy(r->tiles, next, sizeof next);
+            for (uint32_t y = 0; y < keep[4]; y++)
+                view_copy(r, keep[0], kg, klo, klen, keep[1] + y * keep[2], kept + (size_t)y * keep[3], keep[3], 1);
+            memcpy(r->tiles, old, sizeof old);
+        }
+    }
+    for (uint32_t i = 0; i < RSX_TILE_COUNT; i++) {
+        if (!(changed >> i & 1u)) continue;
+        if (old[i].size) flush_range(r, RSX_RAW_LOCATION_MAIN, old[i].offset, old[i].size, 1, NULL);
+        if (next[i].size) flush_range(r, RSX_RAW_LOCATION_MAIN, next[i].offset, next[i].size, 1, NULL);
+    }
+    memcpy(r->tiles, next, sizeof next);
+    for (uint32_t i = 0; i < RSX_TILE_COUNT; i++)
+        if (bits >> i & 1u) record(r, BRR_REC_TILE, q[i], 6, NULL, 0);
+    if (kept) {
+        for (uint32_t y = 0; y < keep[4]; y++)
+            view_copy(r, keep[0], kg, klo, klen, keep[1] + y * keep[2], kept + (size_t)y * keep[3], keep[3], 0);
+        free(kept);
+        guest_bytes(r, keep[0], klo, klen); /* replay puts the kept bytes back after the tile's write-back too */
+    }
+}
+
 /* Flips queued by any thread, taken in order on the render thread. */
 static void take_flips(brr* r)
 {
+    take_tiles(r, NULL);
     if (!SDL_GetAtomicInt(&r->flips_pending)) return;
     uint32_t q[BRR_MAX_FLIPS], n;
     SDL_LockMutex(r->lock);
@@ -1472,6 +1710,36 @@ static int run_bytes(uint32_t offset, int32_t pitch, uint32_t rbytes, uint32_t r
     return 1;
 }
 
+/* The copy below when its source or destination touches a tile: a line at a time, as the RSX sees memory. `s` and `d`
+ * hold the guest bytes [ilo, ilo + ilen) and [olo, olo + olen) the two sides lie in. Every source line comes out
+ * first, so a destination over the source takes the source as it was, as below; each destination line is read and
+ * put back whole, so the bytes its stride skips stay. */
+static void nv0039_tiled(brr* r, uint32_t lin, uint8_t* s, uint32_t ilo, uint32_t ilen, uint32_t lout, uint8_t* d,
+                         uint32_t olo, uint32_t olen)
+{
+    const uint32_t* g = r->nv0039;
+    const uint32_t len = g[NV0039_LINE_LENGTH >> 2], rows = g[NV0039_LINE_COUNT >> 2];
+    const uint32_t fin = g[NV0039_FORMAT >> 2] & 0xFFu, fout = (g[NV0039_FORMAT >> 2] >> 8) & 0xFFu;
+    const int64_t pin = (int32_t)g[NV0039_PITCH_IN >> 2], pout = (int32_t)g[NV0039_PITCH_OUT >> 2];
+    const uint32_t sl = (len - 1u) * fin + 1u, dl = (len - 1u) * fout + 1u;
+    uint8_t* src = (uint8_t*)malloc((size_t)len * rows);
+    uint8_t* line = (uint8_t*)malloc(SDL_max(sl, dl));
+    if (src && line) {
+        for (uint32_t y = 0; y < rows; y++) {
+            view_copy(r, lin, s, ilo, ilen, (uint32_t)(g[NV0039_OFFSET_IN >> 2] + y * pin), line, sl, 1);
+            for (uint32_t x = 0; x < len; x++) src[(size_t)y * len + x] = line[(size_t)x * fin];
+        }
+        for (uint32_t y = 0; y < rows; y++) {
+            const uint32_t at = (uint32_t)(g[NV0039_OFFSET_OUT >> 2] + y * pout);
+            view_copy(r, lout, d, olo, olen, at, line, dl, 1);
+            for (uint32_t x = 0; x < len; x++) line[(size_t)x * fout] = src[(size_t)y * len + x];
+            view_copy(r, lout, d, olo, olen, at, line, dl, 0);
+        }
+    }
+    free(src);
+    free(line);
+}
+
 /* BUFFER_NOTIFY: LINE_COUNT lines of LINE_LENGTH bytes from OFFSET_IN to OFFSET_OUT, lines PITCH_IN and PITCH_OUT
  * bytes apart (signed). FORMAT's low byte is the source's byte stride and the next byte the destination's: one byte is
  * read every in-stride bytes and written every out-stride bytes. ps3recomp's walker does nothing for NV0039, so the
@@ -1494,7 +1762,10 @@ static void nv0039_copy(brr* r)
         warn_once(&bad, "an NV0039 copy with a DMA, format or size the renderer does not take is skipped");
         return;
     }
-    if (!guest_at(r, lin, in, (uint32_t)sin, 0) || !guest_at(r, lout, out, (uint32_t)sout, 0)) {
+    /* The guest bytes each side lies in: its range, or over a tile, the bands of the tile that hold it. */
+    uint32_t ilo, ilen, olo, olen;
+    if (!tile_window(r, lin, in, sin, &ilo, &ilen) || !tile_window(r, lout, out, sout, &olo, &olen) ||
+        !guest_at(r, lin, ilo, ilen, 0) || !guest_at(r, lout, olo, olen, 0)) {
         warn_once(&unmapped, "an NV0039 copy outside mapped guest memory is skipped");
         return;
     }
@@ -1503,9 +1774,15 @@ static void nv0039_copy(brr* r)
      * copy writes, so replay has them as they were; what the copy changes, replay makes again. */
     flush_range(r, lin, in, sin, 0, NULL);
     flush_range(r, lout, out, sout, 0, NULL);
-    const uint8_t* s = guest_at(r, lin, in, (uint32_t)sin, 1);
-    uint8_t* d = guest_at(r, lout, out, (uint32_t)sout, 1);
+    uint8_t* s = guest_at(r, lin, ilo, ilen, 1);
+    uint8_t* d = guest_at(r, lout, olo, olen, 1);
     if (!s || !d) return;
+    const uint32_t ap = (uint32_t)(pout < 0 ? -(int64_t)pout : pout), rb = (len - 1u) * fout + 1u;
+    if (touches_tile(r, lin, in, sin) || touches_tile(r, lout, out, sout)) {
+        nv0039_tiled(r, lin, s, ilo, ilen, lout, d, olo, olen);
+        into_targets(r, lout, out, ap, rb, rows, 0);
+        return;
+    }
     /* A source and destination that overlap in the host's memory go through a copy of the source, as in RPCS3. */
     const int overlap = (uintptr_t)s < (uintptr_t)d + sout && (uintptr_t)d < (uintptr_t)s + sin;
     s += g[NV0039_OFFSET_IN >> 2] - in;
@@ -1530,7 +1807,6 @@ static void nv0039_copy(brr* r)
             for (uint32_t x = 0; x < len; x++) dr[(size_t)x * fout] = sr[(size_t)x * step];
     }
     free(tmp);
-    const uint32_t ap = (uint32_t)(pout < 0 ? -(int64_t)pout : pout), rb = (len - 1u) * fout + 1u;
     into_targets(r, lout, out, ap, rb, rows, 0);
 }
 
@@ -1627,9 +1903,10 @@ static void hook_guest_wrote(void* user, uint32_t location, uint32_t offset, uin
                              uint32_t rows)
 {
     brr* r = (brr*)user;
+    const uint32_t w[5] = {location, offset, pitch, rbytes, rows};
+    take_tiles(r, w);
     /* The bytes are in memory already: the targets take them before a queued flip can look at either. */
     into_targets(r, location, offset, pitch, rbytes, rows, 1);
-    const uint32_t w[5] = {location, offset, pitch, rbytes, rows};
     record(r, BRR_REC_GUEST_WROTE, w, 5, NULL, 0);
     take_flips(r);
 }
@@ -1642,6 +1919,20 @@ static void hook_guest_wrote_ea(void* user, uint32_t ea, uint32_t size)
 {
     const uint32_t w[2] = {ea, size};
     record((brr*)user, BRR_REC_GUEST_WROTE_EA, w, 2, NULL, 0);
+}
+
+/* A tile change, from a guest thread: queued for take_tiles, the latest per tile. */
+static void hook_tile(void* user, uint32_t index, uint32_t location, uint32_t offset, uint32_t size, uint32_t pitch,
+                      uint32_t bank)
+{
+    brr* r = (brr*)user;
+    if (index >= RSX_TILE_COUNT) return;
+    const uint32_t w[6] = {index, location, offset, size, pitch, bank};
+    SDL_LockMutex(r->lock);
+    memcpy(r->tile_queue[index], w, sizeof w);
+    r->tiles_queued |= 1u << index;
+    SDL_SetAtomicInt(&r->tiles_pending, 1);
+    SDL_UnlockMutex(r->lock);
 }
 
 static void hook_idle(void* user, uint32_t why)
@@ -1729,6 +2020,7 @@ brr* brr_create(const brr_desc* desc)
     r->hooks.guest_wrote = hook_guest_wrote;
     r->hooks.guest_wrote_ea = hook_guest_wrote_ea;
     r->hooks.idle = hook_idle;
+    r->hooks.tile = hook_tile;
     return r;
 
 fail:

@@ -20,13 +20,14 @@
  *
  * The walker keeps the FIFO itself: get/put, JUMP/CALL/RET, the semaphores and labels, flip status. The renderer gets:
  * - every method the walker decodes, in FIFO order (NV406E semaphore words excepted: those arrive as `sync`);
- * - flips and display-buffer changes;
+ * - flips, display-buffer changes and tile bindings;
  * - a call before each guest-visible write that the game may order against GPU output (`sync`);
  * - the CPU copies the walker makes in RSX memory on the game's behalf, and SPU writes into guest memory.
  *
  * Threads: `method`, `sync`, `report_value`, `guest_read`, `guest_wrote` and `idle` run on the walker thread, with
  * the FIFO lock held. `flip` and `display_buffer` also come from guest PPU threads (cellGcmSetFlipCommand,
- * cellGcmSetDisplayBuffer). `guest_wrote_ea` comes from SPU threads. Any pointer may be NULL.
+ * cellGcmSetDisplayBuffer), and `tile` comes from them only. `guest_wrote_ea` comes from SPU threads. Any pointer may
+ * be NULL.
  */
 #ifndef RSX_RAW_HOOKS_H
 #define RSX_RAW_HOOKS_H
@@ -77,6 +78,12 @@ typedef struct rsx_raw_hooks {
     void (*guest_wrote_ea)(void* user, uint32_t ea, uint32_t size);
     /* The walker stopped this pass: caught up, parked, waiting, or at a flip. */
     void (*idle)(void* user, uint32_t why);
+    /* cellGcmSetTile, cellGcmBindTile, cellGcmUnbindTile, and the replay of bound tiles when the table is set: tile
+     * `index` (0-14) now covers [offset, offset + size) at `location`, `pitch` bytes a row, from bank `bank` (0-3).
+     * A size or pitch of 0 means the tile is unbound. A tile over main memory changes where the RSX keeps each byte
+     * of it; one over local memory changes nothing the CPU or SPUs see. */
+    void (*tile)(void* user, uint32_t index, uint32_t location, uint32_t offset, uint32_t size, uint32_t pitch,
+                 uint32_t bank);
 } rsx_raw_hooks;
 
 /* Sets the table, which may happen while the walker and guest threads run: hooks start at the next call that loads
