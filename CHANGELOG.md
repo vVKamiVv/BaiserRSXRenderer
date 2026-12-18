@@ -149,3 +149,37 @@
     destination pitch, and overlapping destination lines, checking that a flip shows copied pixels straight from the
     GPU target while the page-write watch reports no writes), and `NV0039` capture records. Two new CTest cases check
     replay: golden scene `m2mf_display` and `capture_far_record` (rejecting a capture record past RSX local memory).
+- Tiled main memory (fifth part of step 2 of the plan):
+  - binding a **tile** over main memory (`cellGcmSetTile`, up to 15 tiles, indices `0-14`) changes where the RSX stores
+    each byte in that range, rearranging it into 256-byte x 64-row blocks (64-row **bands**) interleaved across four
+    memory **banks** (`0-3`) while the CPU and SPUs see raw bytes in place. Under `ps3recomp`'s model, tiles over RSX
+    local memory change nothing the CPU or SPUs see, so local tiles are ignored. Address translation uses `ps3recomp`'s
+    `rsx_tile_address` formula (MIT, derived from envytools' model, MIT), vendored unchanged as
+    `third_party/ps3recomp/rsx_tiling.h` from `ps3recomp` `e85647a`;
+  - `rsx_raw_hooks` and `patches/ps3recomp/0001-raw-hooks.patch`: appended a `tile` hook (`index`, `location`,
+    `offset`, `size`, `pitch`, `bank`; `size` or `pitch` 0 means unbound; `RSX_RAW_HOOKS_ABI` stays `1`, with `size`
+    indicating available fields). Guest PPU threads call `tile` from `gcm_tile_publish` under the lock that orders
+    display-buffer updates, and `rsx_raw_hooks_set` replays bound tiles;
+  - tile queueing and validation: the renderer queues the latest arguments per tile index and applies them on the
+    render thread at its next call (`method`, `sync`, `guest_read`, `guest_wrote`, `idle`, `brr_present` or
+    `brr_read_frame`). Local tiles and tiles with `size` or `pitch` 0 unbind the slot; any other main-memory tile is
+    taken as unbound with a one-time warning unless its offset and size are multiples of 64 KB, its pitch is valid for
+    `cellGcmSetTile` (512 bytes to 64 KB: 1, 3, 5, 7 or 13 times a power of two times 256) and it ends at least one
+    64-row band below 4 GB. When a tile changes, targets overlapping its old or new range are written back through the
+    old tiles and dropped. If a walker CPU write (`guest_wrote`) arrives while a tile change is queued and a flushed
+    target could overwrite it, the renderer preserves the walker's bytes through the new tiles across the flush and
+    records that range for replay;
+  - tiled render targets and `NV0039` copies: a target touching a tile keeps a host copy of its rows in RSX-view order,
+    translating to and from guest memory in aligned 32-byte runs. Mapping checks, the page-write watch, guest-memory
+    reads and capture records use the target's **window** (its linear span widened over each touched tile to whole
+    64-row bands rounded out to 64 KB and clamped to the tile). Targets over a tile whose rows overlap, whose range or
+    window exceeds 4 GB, or whose window is unmapped are skipped with a one-time warning; swizzled surfaces over a tile
+    are skipped with a separate one-time warning. Flips show a matching tiled target straight from its GPU texture.
+    `NV0039` copies touching a tile read all source lines first and update each destination line through the tile, with
+    mapping checks and capture records covering each side's window;
+  - captures and replay: `BRR_REC_TILE` (`11`, carrying the hook's six words) is recorded where the render thread takes
+    the tile (`BRR_CAPTURE_VERSION` stays `1`). `brr_replay` applies each `BRR_REC_TILE` at its record;
+  - tests: the `memory` test covers tiled write-back (four pitches across banks `0-3`), loads, walker writes across a
+    band boundary, binding and unbinding tiles under targets and during walker writes, in-place format changes, refused
+    tiles, tiled `NV0039` copies and tiled captures, verified against `rsx_tile_address`. Two new golden replay scenes
+    (`tiled_target`, `tile_after_draw`) test tiled loading and tile changes after a draw.

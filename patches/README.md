@@ -7,9 +7,11 @@ moves. Ports that do not select BaiserRSXRenderer do not need them.
 
 ## Included patches
 
-- **`ps3recomp/0001-raw-hooks.patch`**: adds `libs/video/rsx_raw_hooks.h`, the `rsx_raw_hooks` callback table and
-  setter (`rsx_raw_hooks_set`), and the hook calls in `libs/video/cellGcmSys.c`. When no table is set, ps3recomp
-  behaves as before.
+- **`ps3recomp/0001-raw-hooks.patch`**: adds `libs/video/rsx_raw_hooks.h`, the `rsx_raw_hooks` callback table
+  (including the `tile` hook for RSX tile bindings and unbindings) and `rsx_raw_hooks_set`, plus hook calls in
+  `libs/video/cellGcmSys.c`. `rsx_raw_hooks_set` replays already-registered display buffers and bound tiles;
+  `gcm_tile_publish` calls the `tile` hook under the same lock that orders display-buffer updates. When no table is
+  set, ps3recomp behaves as before.
 - **`ps3recomp/0002-select-baiser.patch`**: adds the `PS3RECOMP_RSX_BAISER` and `PS3RECOMP_BAISER_DIR` CMake options
   in `CMakeLists.txt`, a BaiserRSXRenderer branch in `templates/project/main.cpp` and `runtime/host/host_posix.c`, and
   Windows stubs in `runtime/host/host_stubs.c` so `ps3recomp_host` (ps3recomp's synthetic test harness) builds on
