@@ -1614,12 +1614,12 @@ static void take_tiles(brr* r, const uint32_t* keep)
     memcpy(r->tiles, next, sizeof next);
     for (uint32_t i = 0; i < RSX_TILE_COUNT; i++)
         if (bits >> i & 1u) record(r, BRR_REC_TILE, q[i], 6, NULL, 0);
-    if (kept) {
+    /* Mapped again: brr_desc.guest doesn't promise a pointer outlasts the calls the flushes made. */
+    if (kept && (kg = guest_at(r, keep[0], klo, klen, 0)))
         for (uint32_t y = 0; y < keep[4]; y++)
             view_copy(r, keep[0], kg, klo, klen, keep[1] + y * keep[2], kept + (size_t)y * keep[3], keep[3], 0);
-        free(kept);
-        guest_bytes(r, keep[0], klo, klen); /* replay puts the kept bytes back after the tile's write-back too */
-    }
+    if (kept && kg) guest_bytes(r, keep[0], klo, klen); /* replay puts the kept bytes back after the write-back too */
+    free(kept);
 }
 
 /* Flips queued by any thread, taken in order on the render thread. */
