@@ -54,9 +54,8 @@ $env:SDL_GPU_DRIVER = "direct3d12"; ctest --test-dir build -C Release
 $env:SDL_GPU_DRIVER = "vulkan"; ctest --test-dir build -C Release
 ```
 
-The fourteen standalone tests pass on both `direct3d12` and `vulkan` in an MSVC build. A `clang-cl` build with
-`ps3recomp` (below) runs sixteen tests: the fourteen standalone tests and two `ps3recomp` tests. All sixteen pass on
-`direct3d12`.
+The sixteen standalone tests pass on both `direct3d12` and `vulkan` in an MSVC build. A `clang-cl` build with
+`ps3recomp` (below) runs eighteen tests: the sixteen standalone tests and two `ps3recomp` tests. All eighteen pass.
 
 ### What the tests check
 
@@ -87,8 +86,14 @@ Key terms used in the tests:
   **`SET_OBJECT`** (method 0) binds an object handle to a subchannel.
 - **`NV0039`** is the RSX memory-to-memory copy engine. It copies lines of bytes between RSX local memory and main
   memory, with optional pitches and byte strides.
+- A **tile** is a main-memory region configured by `cellGcmSetTile` whose bytes the RSX rearranges instead of storing
+  in linear order: it splits the region into 64-row **bands** (each `64 * pitch` bytes, divided into 256-byte x 64-row
+  16 KB blocks) interleaved across four memory **banks** (`0-3`). The CPU and SPUs still read raw bytes at their
+  physical addresses, so the renderer must translate addresses through the tile when reading or writing guest memory.
+  A tiled operation's **window** is its linear byte range widened over each touched tile to whole 64-row bands rounded
+  out to 64 KB (a four-block bank group) and clamped to that tile.
 
-The standalone test suite runs fourteen CTest cases (each `scene_*` test writes its rendered PNG to
+The standalone test suite runs sixteen CTest cases (each `scene_*` test writes its rendered PNG to
 `<build>/scenes/<name>.png`, and writes `<build>/scenes/<name>.diff.png` on a pixel mismatch):
 
 - **`make_scenes`**: runs `brr_scenes` into `<build>/scenes`, generating the synthetic `.brrc` captures,
@@ -113,6 +118,12 @@ The standalone test suite runs fourteen CTest cases (each `scene_*` test writes 
 - **`scene_m2mf_display`**: an `NV0039` copy on subchannel 1 fills rows 8-23 of a `64x32` display buffer (recorded
   black, with no render target) from a 272-byte-pitch local source starting at `x = 2` (byte offset 8). This checks
   that `brr_replay` executes the copy in its single per-location guest memory array and displays the copied rows.
+- **`scene_tiled_target`**: a `64x80` `A8R8G8B8` target (`2048`-byte pitch) over a main-memory tile (`bank` 1) loaded
+  from tiled guest memory, cleared across the end of the first 64-row band, and flipped. Checks that `brr_replay` takes
+  the tile, loads the target through it, and displays the pixels in order rather than scrambled.
+- **`scene_tile_after_draw`**: a linear `64x80` target cleared red, followed by a `BRR_REC_TILE` binding a tile over
+  it, guest memory filled with green, and a blue clear over part of the target. Checks that `brr_replay` applies the
+  tile at its record (flushing the red target before the green memory record lands) rather than at the next method.
 - **`memory`**: runs `brr_memory_test` (`tests/memory.c`). The test keeps guest memory in its own process, so it
   needs no capture and no `ps3recomp`. It checks that:
   - each of the 11 formats with clears (see "Colour formats") is written back at a label in its guest-memory
@@ -185,7 +196,20 @@ The standalone test suite runs fourteen CTest cases (each `scene_*` test writes 
     straight from the GPU target even while the page-write watch reports no external writes (confirming the renderer
     uploaded the copy into the target);
   - recording a capture during an overlapping `NV0039` copy inside a render target writes only two `BRR_REC_MEMORY`
-    records for the copy itself (source and destination), holding memory as it was before the copy wrote anything.
+    records for the copy itself (source and destination), holding memory as it was before the copy wrote anything;
+  - tiled main memory (checked against the vendored `rsx_tile_address` formula): write-back of tiled targets across
+    four pitch/bank combinations (pitches 8192/bank 0, 2048/bank 1, 4096/bank 3 and 768/bank 2); loading a tiled target
+    from guest memory and checking every pixel via a flip; a walker CPU write across the end of the first 64-row band
+    into a cleared tiled target;
+  - tile changes and validation: unbinding and binding a tile under a drawn target; binding a tile over a drawn linear
+    target while a walker write arrives (keeping the walker's bytes on top of the flushed target); rebinding a tiled
+    `R5G6B5` target in place as half-width `A8R8G8B8`; and refusing invalid or local tiles so memory stays linear
+    (offset or size not a multiple of 64 KB, a pitch `cellGcmSetTile` rejects, wrapping past 4 GB, ending within one
+    64-row band of 4 GB, and tiles over local memory);
+  - tiled `NV0039` copies and captures: copies into, out of, within and across the end of a tile, lines copied upwards
+    with stride 4, and a copy into a cleared tiled target; plus recording a capture of a tiled target's load and
+    checking that `BRR_REC_TILE` precedes the first method and `BRR_REC_MEMORY` covers every guest byte under the
+    target.
 - **`capture_bad_record`**: a crafted capture whose `BRR_REC_MEMORY` byte count (`0xFFFFFFFD`) wraps to 0 when rounded
   up in 32 bits; `brr_replay` must reject it with `"is cut short"`.
 - **`capture_far_record`**: a crafted capture with a 4-byte `BRR_REC_MEMORY` record at offset `0xFFFFFFFC` in local
@@ -271,16 +295,18 @@ Exit codes:
 
 A capture records every hook call the renderer receives and every slice of guest memory the renderer reads during those
 calls. Guest-memory reads are written as `BRR_REC_MEMORY` records immediately before the hook record that read them.
-Flips are written when the render thread processes them (after any guest-memory read they trigger), so replaying the
-records in order reproduces the live inputs. `brr_replay` takes each flip at its record, before it reads the next
-record.
+Flips are written when the render thread processes them (after any guest-memory read they trigger), and tile changes
+are written as `BRR_REC_TILE` records when the render thread applies them (followed by a `BRR_REC_MEMORY` record if a
+concurrent walker write had to be restored on top of flushed targets), so replaying the records in order reproduces
+the live inputs. `brr_replay` applies each `BRR_REC_FLIP` and `BRR_REC_TILE` at its record before reading the next
+record. Because `brr_replay` skips unknown record types, adding `BRR_REC_TILE` keeps `BRR_CAPTURE_VERSION` at `1`.
 
-An `NV0039` copy records its source and destination spans after writing back overlapping render targets and before
-writing guest memory. It records nothing it writes, because replay executes the copy again. `brr_replay` stores guest
-memory as one array per location (local and main) up to the furthest recorded byte (unrecorded bytes below it read as
-0), so bytes loaded from `BRR_REC_MEMORY` records and bytes written by the renderer share the same buffer. `brr_replay`
-refuses records with an unknown location or past RSX memory (256 MB for local memory, 512 MB of IO space for main
-memory).
+An `NV0039` copy records its source and destination spans (or tile windows, when a side touches a tile; see "Tiled
+main memory") after writing back overlapping render targets and before writing guest memory. It records nothing it
+writes, because replay executes the copy again. `brr_replay` stores guest memory as one array per location (local and
+main) up to the furthest recorded byte (unrecorded bytes below it read as 0), so bytes loaded from `BRR_REC_MEMORY`
+records and bytes written by the renderer share the same buffer. `brr_replay` refuses records with an unknown location
+or past RSX memory (256 MB for local memory, 512 MB of IO space for main memory).
 
 Before a clear into a render target, or a flip that shows one, the renderer checks the target's guest memory for
 writes by something else (see "The page-write watch"). Each check that reads memory reads the target's whole memory,
@@ -300,7 +326,7 @@ From C code, `brr_desc.capture_path` (in [include/brr/brr.h](../include/brr/brr.
 
 A capture file is little-endian. It starts with an 8-byte header (`BRR_CAPTURE_MAGIC` = `"BRRC"`,
 `BRR_CAPTURE_VERSION` = `1`), followed by 4-byte-padded records (`type`, `nwords`, `nbytes`, `uint32_t words[nwords]`,
-and `uint8_t bytes[nbytes]`). [include/brr/capture.h](../include/brr/capture.h) defines ten record types:
+and `uint8_t bytes[nbytes]`). [include/brr/capture.h](../include/brr/capture.h) defines eleven record types:
 
 - `BRR_REC_METHOD` (`method`, `arg`): one decoded RSX method.
 - `BRR_REC_FLIP` (`buffer_id`): a display flip.
@@ -314,6 +340,8 @@ and `uint8_t bytes[nbytes]`). [include/brr/capture.h](../include/brr/capture.h) 
   into RSX memory.
 - `BRR_REC_GUEST_WROTE_EA` (`ea`, `size`): an SPU (PS3 co-processor) DMA write to guest effective address `ea`.
 - `BRR_REC_IDLE` (`why`): the end of a FIFO drain pass.
+- `BRR_REC_TILE` (`index`, `location`, `offset`, `size`, `pitch`, `bank`): a tile binding or unbinding (the six words
+  passed to the `tile` hook, recorded when the render thread applies it).
 
 Because captures include the guest memory bytes the renderer read, captures recorded from a game contain game data and
 must not be committed to this repository.
@@ -380,16 +408,18 @@ starts.
   from the last look. The result is the same, but each check costs a read of the whole target, and a capture records
   all of that memory at each check (see "Recording and inspecting capture files").
 
-## Current status (step 1 and the first four parts of step 2)
+## Current status (step 1 and the first five parts of step 2)
 
-Step 1 ("Skeleton" in [docs/plan.md](plan.md)) and the first four parts of step 2 ("Render targets and memory":
-colour targets, depth and stencil targets, swizzled render targets, then `NV0039` copies and subchannel bindings)
-implement the following.
+Step 1 ("Skeleton" in [docs/plan.md](plan.md)) and the first five parts of step 2 ("Render targets and memory":
+colour targets, depth and stencil targets, swizzled render targets, `NV0039` copies and subchannel bindings, then tiled
+main memory) implement the following.
 
 - FIFO subchannel tracking via `SET_OBJECT` (method 0) across all eight subchannels, starting from the default
   bindings of `libgcm` (the PS3's low-level RSX graphics library; see "Subchannel bindings and NV0039 copies").
-- `NV0039` memory-to-memory copies on the CPU, kept in step with render targets on both sides (see "Subchannel bindings
-  and NV0039 copies").
+- `NV0039` memory-to-memory copies on the CPU, kept in step with render targets on both sides and routed through bound
+  main-memory tiles (see "Subchannel bindings and NV0039 copies" and "Tiled main memory").
+- Up to 15 bound tiles over main memory (indices 0-14), with render targets, loads, write-back and `NV0039` copies
+  going through them (see "Tiled main memory").
 - Colour clears (`CLEAR_SURFACE` with all four RGBA channels enabled), clipped to the intersection of the scissor
   rectangle and the surface clip (and, for a swizzled surface, its size).
 - Depth and stencil clears (bit 0 and bit 1 of `CLEAR_SURFACE`'s argument, together or alone) into the zeta
@@ -397,9 +427,9 @@ implement the following.
 - Up to four colour targets per clear (multiple render targets, MRT).
 - Antialiased linear surfaces held at sample resolution, with pixel-space scissor coordinates scaled to sample
   resolution.
-- Up to 64 render targets in all, colour and depth, linear or swizzled, each up to `8192x8192`, each held in an SDL3
-  texture format chosen for its RSX format (see "Colour formats", "Depth formats" and "Swizzled surfaces"). Only a
-  clear creates a target.
+- Up to 64 render targets in all, colour and depth, linear, swizzled or tiled, each up to `8192x8192`, each held in an
+  SDL3 texture format chosen for its RSX format (see "Colour formats", "Depth formats", "Swizzled surfaces" and "Tiled
+  main memory"). Only a clear creates a target.
 - Flips and present for up to 8 display buffers, each up to `4096x4096` (see "Display buffers").
 
 ### Render targets and guest memory
@@ -453,11 +483,13 @@ Known limits:
 
 ### Display buffers
 
-A flip shows a display buffer straight from a render target only when the target is linear, has the display buffer's
-location, offset and pitch, covers its width and height, and is `A8R8G8B8`, `X8R8G8B8_Z8R8G8B8` or
+A flip shows a display buffer straight from a render target only when the target is linear or tiled, has the display
+buffer's location, offset and pitch, covers its width and height, and is `A8R8G8B8`, `X8R8G8B8_Z8R8G8B8` or
 `X8R8G8B8_O8R8G8B8`. Otherwise the renderer writes back the targets over the display buffer's memory and reads the
 frame from guest memory as big-endian A8R8G8B8. A display buffer has only a linear pitch and no swizzle mode, so a
-flip over a swizzled target shows guest memory row by row as it lies. Either way, the frame's alpha is ignored.
+flip over a swizzled target shows guest memory row by row as it lies. A display buffer in main memory that no matching
+target holds is also read linearly, ignoring tiles (`ps3recomp` passes local display buffers only, so this can only
+occur in hand-made captures). Either way, the frame's alpha is ignored.
 
 ### Colour formats
 
@@ -663,12 +695,82 @@ stride in bits 8-15 (each 1-4: one byte is read every in-stride bytes and writte
 
 `NV3062`, `NV309E`, `NV308A` and `NV3089` stay walker CPU copies until the 2D engines move to the GPU.
 
+### Tiled main memory
+
+A game can bind up to 15 **tiles** (indices `0-14`) over main memory with `cellGcmSetTile`. Inside a bound tile, the
+RSX does not store rows linearly: it divides the range into 64-row **bands** (`64 * pitch` bytes each), splits each
+band into 256-byte x 64-row (16 KB) blocks, and interleaves groups of four blocks (64 KB) across four memory **banks**
+(`0-3`). Within each block, the low 5 bits of the offset stay unchanged, so aligned 32-byte runs remain contiguous in
+guest memory. Because the CPU (PPU) and SPUs still read and write raw bytes at their physical addresses, the renderer
+must translate addresses through any bound tile whenever it loads, checks, writes back or copies tiled main memory;
+otherwise pixels and data are scrambled. Under `ps3recomp`'s model (not a recorded hardware test), tiles over RSX
+local memory change nothing the CPU or SPUs see, so the renderer ignores local tiles.
+
+Address translation uses `ps3recomp`'s `rsx_tile_address` formula (MIT, derived from envytools' model, MIT), vendored
+unchanged as `third_party/ps3recomp/rsx_tiling.h` from `ps3recomp` `e85647a` (the renderer uses only `rsx_tile` and
+`rsx_tile_address`). It matches a PS3 hardware dump of tiled main memory at pitch 8192 across banks `0-3` (see
+"Hardware facts" in [docs/plan.md](plan.md)).
+
+- **Hook and queueing.** Guest PPU threads call `rsx_raw_hooks.tile` with `(index, location, offset, size, pitch,
+  bank)`; a `size` or `pitch` of 0 unbinds that slot, and indices `15` and above are ignored. In `ps3recomp`,
+  `gcm_tile_publish` updates the walker's tile table first and then calls `tile` under the lock that orders
+  display-buffer updates, passing `cellGcmSetTile`'s stored `bank` value (which the renderer masks to `0-3`).
+  `rsx_raw_hooks_set` replays already-bound tiles when the hook table is installed. Because `tile` runs on guest PPU
+  threads, the renderer queues the latest arguments for each tile index and applies them on the render thread at its
+  next call (`method`, `sync`, `guest_read`, `guest_wrote`, `idle`, `brr_present` or `brr_read_frame`).
+- **Validation.** Local tiles and tiles with `size` or `pitch` 0 unbind the slot silently. Any other main-memory tile
+  is taken as unbound with a one-time warning unless:
+  - its `offset` and `size` are multiples of 64 KB (`CELL_GCM_TILE_ALIGN_OFFSET` and `CELL_GCM_TILE_ALIGN_SIZE`);
+  - its `pitch` is valid for `cellGcmSetTile` (512 bytes to 64 KB: 1, 3, 5, 7 or 13 times a power of two times 256);
+  - it ends at least one 64-row band (`64 * pitch` bytes) below 4 GB, so block numbers in the address formula do not
+    wrap 32 bits.
+
+  `ps3recomp`'s own tile table (`rsx_tiling_set`) keeps any main-memory tile with a non-zero size and pitch, so its
+  walker goes through a misaligned tile or one ending near 4 GB; its `rsx_tile_address` finds no place for any byte of
+  a tile whose pitch `cellGcmSetTile` does not take.
+- **Tile changes and concurrent walker writes.** When the render thread applies queued changes, it writes back
+  (through the old tiles) and drops every render target overlapping the old or new range of any tile that actually
+  changed, so those targets reload through the new tiles when next used. Because `gcm_tile_publish` updates the
+  walker's tile table before calling the renderer's `tile` hook, a walker CPU write (`guest_wrote`) can arrive while
+  the tile change is still queued, having already written bytes through the new tiles. For a main-memory walker write
+  whose window overlaps a drawn target that the tile change is about to flush, the renderer saves the walker's written
+  rows through the new tiles first, flushes and drops the affected targets through the old tiles, installs the new
+  tiles, writes the saved rows back through the new tiles, and records that guest-memory window after `BRR_REC_TILE`
+  so replay restores the walker's bytes on top of the flushed targets too.
+- **Render targets and windows.** A render target whose linear rows touch a bound main-memory tile keeps a host copy
+  of its rows in RSX-view order (`pitch` bytes apart), filled from and written back to guest memory in aligned 32-byte
+  runs through `rsx_tile_address`. The guest bytes it touches form its **window**: the target's linear byte range,
+  widened over each touched tile to whole 64-row bands rounded out to 64 KB (the four-block bank group) and clamped to
+  that tile. Mapping checks, the page-write watch, guest-memory reads and capture records all operate on that window.
+  Loads and external-write checks read the window once, extract rows into the host copy, and hash each row just as for
+  linear and swizzled targets; write-back writes only drawn pixel spans back through the tile. A tiled colour target
+  grows in place if the grown size stays tiled, fits in 4 GB and has a mapped window; otherwise the old target is
+  written back and dropped. A target touching a tile is skipped with a one-time warning if its rows overlap, its range
+  or window exceeds 4 GB, or its window is unmapped. A flip shows a matching tiled target straight from its GPU
+  texture (see "Display buffers").
+- **`NV0039` copies.** When an `NV0039` copy's source or destination touches a tile, mapping checks and capture
+  records cover each side's window. After flushing overlapping targets, the renderer reads every source line through
+  the tile into a temporary buffer (so overlapping source and destination see the original source), then reads,
+  updates and writes back each destination line through the tile (keeping bytes skipped by a destination stride
+  intact), and uploads the copied bytes into targets over the destination.
+
+Known limits of tiled main memory:
+
+- Swizzled surfaces over a tile are not drawn (skipped with a one-time warning).
+- A main-memory display buffer with no matching render target is read linearly, ignoring tiles (`ps3recomp` passes
+  local display buffers only, so this can occur only in hand-made captures).
+- Tile compression is not implemented (the `tile` hook carries no compression fields).
+- Tiled `NV0039` copies of very many short lines are slow because each source and destination line goes through the
+  tile address formula separately.
+
 ### Not implemented yet
 
 - `G8B8` surfaces.
 - Clears of the two wide float formats (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`).
-- Antialiased swizzled surfaces, swizzled surfaces larger than `8192x8192`, and swizzled surfaces of formats wider
-  than 4 bytes (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`).
+- Antialiased swizzled surfaces, swizzled surfaces larger than `8192x8192`, swizzled surfaces of formats wider than
+  4 bytes (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`), and swizzled surfaces over a tile in main memory.
+- Tile compression, and reading a main-memory display buffer without a matching render target through a tile
+  (`ps3recomp` passes local display buffers only, so this can occur only in hand-made captures).
 - Depth targets on a GPU backend that accepts neither DXIL nor SPIR-V shaders, such as Metal (see "Depth formats").
 - Clears of only some colour channels.
 - Draws, textures, shaders and occlusion queries.
@@ -685,6 +787,11 @@ The renderer prints a one-time warning on `stderr` the first time it skips each 
   whole clear is skipped, depth and stencil included);
 - a swizzled surface of a format wider than 4 bytes (`F_W16Z16Y16X16` or `F_W32Z32Y32X32`; not reached by clears yet,
   since those formats have no clears yet);
+- a swizzled surface over a tile in main memory (not drawn);
+- a render target over a tile whose rows overlap, whose range or window does not fit in 4 GB, or whose window is not
+  mapped (not drawn);
+- a main-memory tile with an offset, size or pitch that `libgcm` does not take, or that ends within a 64-row band of
+  4 GB (taken as unbound);
 - a `SET_OBJECT` naming an object handle the renderer does not know (methods on that subchannel are ignored);
 - an `NV0039` copy with a DMA handle, format or size the renderer does not take (non-memory DMA handle, stride outside
   1-4, over 64 MB copied (`LINE_LENGTH * LINE_COUNT`), a source or destination byte span over 64 MB, or a span outside

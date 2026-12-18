@@ -1,8 +1,8 @@
 # Plan
 
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
-order. Step 1 (the skeleton) and the first four parts of step 2 (colour targets, depth and stencil targets, swizzled
-render targets, then NV0039 memory-to-memory copies and FIFO subchannel bindings) are done; see
+order. Step 1 (the skeleton) and the first five parts of step 2 (colour targets, depth and stencil targets, swizzled
+render targets, NV0039 memory-to-memory copies and FIFO subchannel bindings, then tiled main memory) are done; see
 [building.md](building.md) for how to build and test them.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
@@ -246,13 +246,21 @@ the render targets' contents at the start of the frame.
        `NV0039`), with signed pitches, byte strides 1-4, overlapping source and destination buffered as reading the
        whole source first, render targets over the source or destination written back beforehand, and destination
        targets updated afterwards; plus single-array-per-location guest memory in `brr_replay` (so captured memory
-       reads and renderer writes share one buffer) with RSX memory bounds checks (256 MB local, 512 MB main IO space).
+       reads and renderer writes share one buffer) with RSX memory bounds checks (256 MB local, 512 MB main IO space);
+     - tiled main memory: up to 15 main-memory tiles via the `tile` hook (rearranging the RSX's view into 64-row bands
+       of 16 KB blocks interleaved across four banks, using ps3recomp's vendored `rsx_tile_address` formula); tile
+       changes queued from guest PPU threads and applied on the render thread after writing back and dropping targets
+       over old and new ranges (preserving any concurrent walker write that flushed targets could overwrite); tiled
+       render targets and `NV0039` copies reading and writing through bound tiles using 64-row-band windows rounded out
+       to 64 KB; and `BRR_REC_TILE` records in captures and `brr_replay`.
    - Left:
      - G8B8, clears of the two wide float formats (`F_W16Z16Y16X16` and `F_W32Z32Y32X32`), and swizzled targets for
        those two formats (which need the 4-byte swizzle unit);
-     - the 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) and `NV0039` on the GPU. Until then, the 2D engines stay
-       CPU copies made by `ps3recomp`'s walker (reported to the renderer through the `guest_read` and `guest_wrote`
-       hooks), and `NV0039` runs on the CPU in this renderer.
+     - the 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) and `NV0039` on the GPU, once draws exist and a PS3
+       test settles how `NV3089` clips, where it samples within a source pixel, how it filters and how it converts
+       formats (see "Open questions"). Until then, the 2D engines stay CPU copies made by `ps3recomp`'s walker
+       (reported to the renderer through the `guest_read` and `guest_wrote` hooks), and `NV0039` runs on the CPU in
+       this renderer.
 3. **Shaders.** The decoder, the intermediate form, the emitter, the interpreter fallback and the disk cache.
 4. **Textures.**
    - Every format, with swizzled and tiled layouts.
@@ -277,7 +285,7 @@ test pinned to the current default, so a later hardware result changes one place
 | Depth and stencil clear value | CLEAR_SURFACE writes ZSTENCIL_CLEAR_VALUE's bits as they are, in all four depth formats: the low 16 bits for Z16, and for Z24S8 bits 31-8 as depth and bits 7-0 as stencil. Depth and stencil are cleared together or alone, over the same area as a colour clear. Z16 has no stencil, so a stencil-only clear of Z16 does nothing. Coded in `zs_clear` (`src/brr.c`) and pinned by `tests/memory.c`. | The same PS3 output on RPCS3 issue #19726: a clear stores the clear value's bits raw in all four formats. |
 | Swizzled render targets | `SURFACE_FORMAT` (`0x0208`) type 2 (bits 8-11). Size is `2^lw` x `2^lh` from bits 16-23 (`lw`) and 24-31 (`lh`), up to `8192x8192`; clears clip to the scissor, surface clip and that size. Surface pitches are ignored: pixels are packed into one run of `width * height * bytes per pixel` bytes in 2D Morton order (interleaving the bits of pixel coordinates `(x, y)` from the lowest bit up, an `x` bit then a `y` bit, while both have bits left, then the longer axis's remaining bits in order). The depth (zeta) surface is swizzled whenever the colour surface is, at the same size with its own pixel size. Antialiased swizzled surfaces and those larger than `8192x8192` are skipped with a warning; formats wider than 4 bytes are skipped with a warning because the 4-byte swizzle unit below is not coded yet. Coded in `brr_swizzle_masks`, `brr_deposit` and `brr_extract` (`src/surface.c`) and `on_clear`, `surface_target`, `bind_target`, `swz_row` and `written_bytes` (`src/brr.c`); pinned by `tests/memory.c`. | Mesa's nv30 driver: `nv30_state_validate.c` sets one type field for colour and zeta and writes the log2 sizes; `nv30_transfer.c` (`swizzle2d_ptr`) gives the Morton order; `nv30_miptree.c` never swizzles an antialiased miptree (surface). RPCS3 (read for facts only): `RSXGraphEngine.cpp` ("packed render", ignoring the surface pitch) and `TextureUtils.cpp` (`calculate_z_index`). No PS3 test recorded. |
 | Swizzle unit for texels wider than 4 bytes | 4-byte words, not whole texels. ps3recomp swizzles whole texels, which is wrong. | RPCS3 PR #18627 made this change and fixed three games. |
-| Tiled main memory | The tile address formula that matches the PS3 dump. RPCS3's formula and ps3recomp's `rsx_tile_address` both match it. The bank comes from bits 4-5 of the tile word. | The formula: a PS3 dump of tiled main memory at pitch 8192, banks 0-3 (RPCS3 PR #19785). The bank bits: RPCS3 PR #20071, which fixed a game. |
+| Tiled main memory | The tile address formula that matches the PS3 dump: RPCS3's formula and ps3recomp's `rsx_tile_address` both match it. A main-memory tile's offset and size must be multiples of 64 KB (`CELL_GCM_TILE_ALIGN_OFFSET` and `CELL_GCM_TILE_ALIGN_SIZE`), its pitch must be one `cellGcmSetTile` accepts (512 bytes to 64 KB: 1, 3, 5, 7 or 13 times a power of two times 256), and it must end at least one 64-row band below 4 GB so block numbers fit in 32 bits; any other main-memory tile is taken as unbound with a one-time warning. Local-memory tiles are ignored under ps3recomp's model (not a recorded hardware test). The bank comes from bits 4-5 of the tile word; the `tile` hook passes `cellGcmSetTile`'s stored `bank` argument, which the renderer masks to 0-3. Coded in `third_party/ps3recomp/rsx_tiling.h` (`rsx_tile_address`) and `take_tiles`, `tile_window`, `view_copy`, `surface_layout` and `nv0039_tiled` (`src/brr.c`); pinned by `tests/memory.c` and `tests/scenes.c`. | The formula: a PS3 dump of tiled main memory at pitch 8192, banks 0-3 (RPCS3 PR #19785). The bank bits: RPCS3 PR #20071, which fixed a game. The 64 KB alignment constants (`CELL_GCM_TILE_ALIGN_OFFSET` and `CELL_GCM_TILE_ALIGN_SIZE`): RPCS3's `rpcs3/Emu/RSX/gcm_enums.h`, read for the values only. |
 | Colour surfaces in guest memory | Each pixel is one big-endian word: 16 bits for R5G6B5 and X1R5G5B5, 8 for B8, 32 for the other formats. The two float formats store one big-endian word per component (16-bit halves for W16Z16Y16X16, 32-bit floats for W32Z32Y32X32) in the order X, Y, Z, W. The X formats (X1R5G5B5, X8R8G8B8, X8B8G8R8) write their unused bits as 0 (Z variants) or 1 (O variants). G8B8: unknown (see "Open questions"). Coded in `src/surface.c`; `tests/memory.c` pins the 11 formats that have clears; the two float formats have no target until they have clears. | The byte swaps and channel order that RPCS3 applies to each surface format when it moves one to or from guest memory (`rpcs3/Emu/RSX/GL/GLRenderTargets.cpp`, `GLTexture.cpp`), and its comment "Prefix o = 1, z = 0". No PS3 test recorded. |
 | Colour clear value | CLEAR_SURFACE writes COLOR_CLEAR_VALUE's bits as one pixel of the surface's format: the low 16 bits for a 16-bit format, the low 8 bits for B8, all 32 bits for the 32-bit formats. The two float formats: unknown (see "Open questions"). Coded in `brr_clear_value` (`src/surface.c`) and pinned by `tests/memory.c`. | Mesa's nv30 driver packs the clear colour in the surface's own format (`src/gallium/drivers/nouveau/nv30/nv30_clear.c`, `pack_rgba`). No PS3 test recorded. |
 | Anti-aliasing sample positions | Unknown. Anti-aliased surfaces are drawn supersampled, one pixel per sample, instead of with host MSAA. The positions go in one table. | None recorded |
@@ -290,6 +298,7 @@ test pinned to the current default, so a later hardware result changes one place
   - whether 24-bit float depth rounds or truncates. A fragment program that exports z = 0.1 tells them apart: the
     stored value is 0x7B9999 if truncated, 0x7B999A if rounded;
   - tiled memory at pitches other than 8192, in local memory, and with compression;
+  - what the RSX does with bytes it is writing under a tile that changes at that moment;
   - swizzled render targets when the surface clip is smaller than the `2^lw` x `2^lh` size in `SURFACE_FORMAT`:
     whether the hardware lays out pixels using the `2^lw` x `2^lh` size (this renderer's default) or the clip size
     (what RPCS3 takes as the size); Mesa's nv30 driver sets both to the same power of two, so no source settles it;
@@ -303,7 +312,9 @@ test pinned to the current default, so a later hardware result changes one place
   - what the RSX does for an `NV0039` copy whose source and destination overlap in memory: whether it reads the whole
     source before writing (this renderer's default, as RPCS3 does) or streams lines so writes overwrite later reads;
   - whether the RSX masks oversized `NV0039` fields (such as line count, line length or pitches) in hardware, or
-    whether the 2047-line and `0x3FFFFF`-byte limits are `libgcm`'s own split limits.
+    whether the 2047-line and `0x3FFFFF`-byte limits are `libgcm`'s own split limits;
+  - how `NV3089` (scaled image copies) applies its clip rectangle, where it samples within a source pixel, how it
+    filters and how it converts between formats: `ps3recomp`'s walker and RPCS3 do these differently.
 
   A PSL1GHT test program can cover these. RPCS3 can run it to check the program itself. Only a run on a real PS3,
   once one is available, settles the facts.
@@ -316,7 +327,8 @@ behind each reused idea. Any code copied from it goes in its own file with its M
 Tables copied from Mesa's nv30 driver (MIT) go in their own files, with the MIT notice and the Mesa commit they came
 from. RPCS3 (GPL-2.0) is read for design and hardware facts only; none of its code is copied.
 
-`rsx_dispatch.c` and `rsx_dispatch.h` are vendored from ps3recomp at `e85647a` (MIT) in
-[third_party/ps3recomp/](../third_party/ps3recomp/) with its [LICENSE](../third_party/ps3recomp/LICENSE). CMake
+`rsx_dispatch.c`, `rsx_dispatch.h` and `rsx_tiling.h` are vendored from ps3recomp at `e85647a` (MIT) in
+[third_party/ps3recomp/](../third_party/ps3recomp/) with its [LICENSE](../third_party/ps3recomp/LICENSE);
+`rsx_tiling.h` also carries envytools' MIT notice for the tiling model its address formula is derived from. CMake
 fetches [stb](https://github.com/nothings/stb) (`stb_image.h` and `stb_image_write.h`, public domain or MIT) only when
 `BRR_BUILD_TESTS` is `ON`, for PNG reading and writing in `brr_replay` and `brr_scenes`.
