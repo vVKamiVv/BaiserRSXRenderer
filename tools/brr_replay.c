@@ -81,6 +81,7 @@ static uint32_t words_needed(uint32_t type)
     case BRR_REC_GUEST_WROTE: return 5;
     case BRR_REC_GUEST_WROTE_EA: return 2;
     case BRR_REC_IDLE: return 1;
+    case BRR_REC_TILE: return 6;
     default: return 0;
     }
 }
@@ -148,6 +149,11 @@ static int replay(const char* path, int window, frame* out)
         case BRR_REC_GUEST_WROTE: h->guest_wrote(h->user, w[0], w[1], w[2], w[3], w[4]); break;
         case BRR_REC_GUEST_WROTE_EA: h->guest_wrote_ea(h->user, w[0], w[1]); break;
         case BRR_REC_IDLE: h->idle(h->user, w[0]); break;
+        case BRR_REC_TILE:
+            /* Taken here too, like a flip: what the targets over it put back comes before any later memory. */
+            h->tile(h->user, w[0], w[1], w[2], w[3], w[4], w[5]);
+            h->idle(h->user, 0);
+            break;
         default: break; /* a newer record type: nothing this renderer reads */
         }
         if (rc) break;

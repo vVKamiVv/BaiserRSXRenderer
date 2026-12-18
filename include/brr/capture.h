@@ -32,6 +32,7 @@ enum {
     BRR_REC_GUEST_WROTE = 8,    /* location, offset, pitch, row_bytes, rows */
     BRR_REC_GUEST_WROTE_EA = 9, /* ea, size */
     BRR_REC_IDLE = 10,          /* why */
+    BRR_REC_TILE = 11,          /* index, location, offset, size, pitch, bank */
 };
 
 typedef struct brr_capture brr_capture;

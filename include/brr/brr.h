@@ -4,8 +4,8 @@
  * Direct3D 12, Vulkan or Metal through SDL3's GPU API.
  *
  * All GPU work happens on one thread: the one that calls brr_create, the walker-thread hooks, brr_pump, brr_present
- * and brr_read_frame. The `flip` and `display_buffer` hooks may come from other threads; a flip is queued and taken
- * on the render thread at its next call.
+ * and brr_read_frame. The `flip`, `display_buffer` and `tile` hooks may come from other threads; a flip or a tile
+ * change is queued and taken on the render thread at its next call.
  */
 #ifndef BRR_H
 #define BRR_H

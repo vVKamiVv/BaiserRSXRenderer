@@ -81,7 +81,7 @@ if(BRR_BUILD_TESTS)
 
     add_executable(brr_scenes tests/scenes.c tools/image.c)
     target_include_directories(brr_scenes SYSTEM PRIVATE "${stb_SOURCE_DIR}")
-    target_include_directories(brr_scenes PRIVATE tools)
+    target_include_directories(brr_scenes PRIVATE tools third_party/ps3recomp) # rsx_tiling.h for the tiled scene
     target_link_libraries(brr_scenes PRIVATE baiser_rsx)
     brr_warnings(brr_scenes)
 
@@ -100,6 +100,7 @@ if(BRR_BUILD_TESTS)
     # Render targets and guest memory, with guest memory in the test process.
     add_executable(brr_memory_test tests/memory.c)
     target_link_libraries(brr_memory_test PRIVATE baiser_rsx)
+    target_include_directories(brr_memory_test PRIVATE third_party/ps3recomp) # rsx_tiling.h, the tests' tile formula
     brr_warnings(brr_memory_test)
     add_test(NAME memory COMMAND brr_memory_test)
 
