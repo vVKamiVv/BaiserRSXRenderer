@@ -383,6 +383,116 @@ static int write_far_record(const char* path)
     return fclose(f) != 0 || bad;
 }
 
+/* ---- program captures for the shader dump (BRR_SHADER_DUMP), with no golden image --------------------------- */
+
+#define VP_UPLOAD_INST    0x0B80
+#define VP_UPLOAD_FROM_ID 0x1E9C
+#define VP_START_FROM_ID  0x1EA0
+#define SHADER_PROGRAM    0x08E4
+#define BEGIN_END         0x1808
+#define FP_AT             0x00100000u /* local */
+
+/* Slots `n` of four words each at slot `at` of the transform program store. */
+static void vp_upload(scene* s, uint32_t at, const uint32_t (*w)[4], uint32_t n)
+{
+    method(s, VP_UPLOAD_FROM_ID, at);
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t k = 0; k < 4; k++) method(s, VP_UPLOAD_INST + 16 * i + 4 * k, w[i][k]);
+}
+
+static void draw(scene* s)
+{
+    method(s, BEGIN_END, 5);
+    method(s, BEGIN_END, 0);
+}
+
+/* A fragment program slot as it lies in guest memory: each word's 16-bit halves swapped, each half big-endian. */
+static void fp_slot(uint8_t* b, const uint32_t w[4])
+{
+    for (int k = 0; k < 4; k++, b += 4)
+        b[0] = (uint8_t)(w[k] >> 8), b[1] = (uint8_t)w[k], b[2] = (uint8_t)(w[k] >> 24), b[3] = (uint8_t)(w[k] >> 16);
+}
+
+/* The words below are checked by brr_program_test (test_scene_words), which decodes them. */
+static const uint32_t k_vp_rcp[2][4] = {
+    {0x001f9c6cu, 0x1000000du, 0x8486c343u, 0x623e0004u}, /* sca RCP R0+o[1], R4.xxxx: real-RSX words, RPCS3 #19778 */
+    {0, 0, 0, 1},                                         /* END */
+};
+
+/* A VP at slot 10 and an FP with an inline constant, drawn; then the same VP at slot 300, not printed again. */
+static void ucode_dump(scene* s)
+{
+    static const uint32_t fp[2][4] = {
+        {0x01001E01u, 0x1C9DC802u, 0, 0},           /* MOVR R0, k0 with END */
+        {0x3F000000u, 0x3E800000u, 0x3F800000u, 0}, /* k0 = (0.5, 0.25, 1, 0) */
+    };
+    uint8_t mem[256] = {0}; /* the dump's first window */
+    fp_slot(mem, fp[0]);
+    fp_slot(mem + 16, fp[1]);
+    const uint32_t where[2] = {0, FP_AT};
+    vp_upload(s, 10, k_vp_rcp, 2);
+    method(s, VP_START_FROM_ID, 10);
+    brr_capture_write(s->c, BRR_REC_MEMORY, where, 2, mem, sizeof mem);
+    method(s, SHADER_PROGRAM, FP_AT | 1);
+    draw(s);
+    vp_upload(s, 300, k_vp_rcp, 2);
+    method(s, VP_START_FROM_ID, 300);
+    draw(s);
+    display(s, 0, 0, PITCH, 64, 32);
+    surface(s, FMT_A8R8G8B8, 0, 0, 0, 64, 32);
+    clear(s, 0xFF101830u);
+    flip(s, 0);
+}
+
+/* An FP near the end of local memory, with nothing recorded there. */
+static void ucode_far(scene* s)
+{
+    method(s, SHADER_PROGRAM, 0x0FFFFFF0u | 1);
+    draw(s);
+}
+
+/* An FP of 8193 MOVR R0, R1 slots, none with END: one more than the slot limit. */
+static void ucode_noend(scene* s)
+{
+    static const uint32_t mov[4] = {0x01001E00u, 0x1C9DC804u, 0, 0};
+    const uint32_t n = 8193, where[2] = {0, FP_AT};
+    uint8_t* mem = (uint8_t*)malloc((size_t)n * 16);
+    if (!mem) return;
+    for (uint32_t i = 0; i < n; i++) fp_slot(mem + 16 * i, mov);
+    brr_capture_write(s->c, BRR_REC_MEMORY, where, 2, mem, n * 16);
+    free(mem);
+    method(s, SHADER_PROGRAM, FP_AT | 1);
+    draw(s);
+}
+
+/* VP_START_FROM_ID past the 544-slot store. */
+static void ucode_start(scene* s)
+{
+    method(s, VP_START_FROM_ID, 0x3FF);
+    draw(s);
+}
+
+/* A VP whose first slot is BRI to slot 700 = 512 + 23 * 8 + 4, past the store: scalar op 9 under TR, target bit 9
+ * in D0.23, bits 3-8 in D2 0-5 and bits 0-2 in D3 29-31. With it, an FP whose IF ends at dword 0x15, not a slot
+ * boundary, so both stages refuse the same draw for the same reason. */
+static void ucode_target(scene* s)
+{
+    static const uint32_t bri[1][4] = {{0x00801C00u, 0x48000000u, 23, 4u << 29}};
+    static const uint32_t fp[2][4] = {
+        {0x42400000u, 0x00100000u, 0x80000008u, 0x15u}, /* IF GT.x, else at slot 2, end at dword 0x15 */
+        {0x01001E01u, 0x1C9DC804u, 0, 0},               /* MOVR R0, R1 with END */
+    };
+    uint8_t mem[256] = {0}; /* the dump's first window */
+    fp_slot(mem, fp[0]);
+    fp_slot(mem + 16, fp[1]);
+    const uint32_t where[2] = {0, FP_AT};
+    vp_upload(s, 0, bri, 1);
+    method(s, VP_START_FROM_ID, 0);
+    brr_capture_write(s->c, BRR_REC_MEMORY, where, 2, mem, sizeof mem);
+    method(s, SHADER_PROGRAM, FP_AT | 1);
+    draw(s);
+}
+
 typedef struct scene_def {
     const char* name;
     void (*write)(scene*);
@@ -402,6 +512,11 @@ static const scene_def k_scenes[] = {
     {"m2mf_display", scene_m2mf_display, 64, 32},
     {"tiled_target", scene_tiled_target, 64, 80},
     {"tile_after_draw", scene_tile_after_draw, 64, 80},
+};
+
+static const scene_def k_ucode[] = {
+    {"ucode_dump", ucode_dump, 0, 0},   {"ucode_far", ucode_far, 0, 0},       {"ucode_noend", ucode_noend, 0, 0},
+    {"ucode_start", ucode_start, 0, 0}, {"ucode_target", ucode_target, 0, 0},
 };
 
 int main(int argc, char** argv)
@@ -442,6 +557,17 @@ int main(int argc, char** argv)
     if (write_bad_record(bad) != 0) rc = 1;
     snprintf(bad, sizeof bad, "%s/far_record.brrc", out);
     if (write_far_record(bad) != 0) rc = 1;
+    for (size_t i = 0; i < SDL_arraysize(k_ucode); i++) {
+        snprintf(bad, sizeof bad, "%s/%s.brrc", out, k_ucode[i].name);
+        scene s = {brr_capture_open(bad), NULL, 0, 0};
+        if (!s.c) {
+            fprintf(stderr, "[scenes] cannot write %s\n", bad);
+            rc = 1;
+        } else {
+            k_ucode[i].write(&s);
+        }
+        brr_capture_close(s.c);
+    }
     printf("[scenes] %zu scene(s) written to %s\n", SDL_arraysize(k_scenes), out);
     return rc;
 }

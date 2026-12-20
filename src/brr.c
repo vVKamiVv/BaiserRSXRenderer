@@ -9,6 +9,7 @@
  */
 #include "brr/brr.h"
 #include "brr/capture.h"
+#include "program.h"
 #include "rsx_dispatch.h"
 #include "rsx_tiling.h"
 #include "shaders/shaders.h"
@@ -44,6 +45,7 @@ enum { OBJ_NONE, OBJ_NV4097, OBJ_NV0039, OBJ_NV3062, OBJ_NV309E, OBJ_NV308A, OBJ
 #define REG_PITCH_D        0x0284
 #define REG_SCISSOR_H      0x08C0
 #define REG_SCISSOR_V      0x08C4
+#define REG_SHADER_PROGRAM 0x08E4 /* bits 0-1: 1 local, 2 main; the rest the offset; raw 0: no program */
 #define REG_CONTROL0       0x03B0 /* bit 12: float depth (RPCS3, rpcs3/Emu/RSX/rsx_decode.h) */
 
 /* Depth-target pipelines, by what they do (the shaders are in src/shaders): */
@@ -145,6 +147,9 @@ struct brr {
     SDL_AtomicInt tiles_pending;
 
     brr_capture* cap; /* written under `lock` */
+
+    uint64_t dumped[256]; /* BRR_SHADER_DUMP: ids of the programs printed so far */
+    uint32_t ndumped;
 
     uint64_t cmd_bytes; /* transient GPU memory the open command buffer holds (spent) */
     uint32_t last_clear;
@@ -1810,6 +1815,103 @@ static void nv0039_copy(brr* r)
     into_targets(r, lout, out, ap, rb, rows, 0);
 }
 
+/* ---- shader dump --------------------------------------------------------------------------------------------- */
+
+/* BRR_SHADER_DUMP: each new program's disassembly, at its first draw. A capture holds every guest byte it reads,
+ * so brr_replay prints the same. */
+static void dump_one(brr* r, const char* kind, const brr_prog* p)
+{
+    static int full;
+    for (uint32_t i = 0; i < r->ndumped; i++)
+        if (r->dumped[i] == p->id) return;
+    if (r->ndumped == SDL_arraysize(r->dumped)) {
+        warn_once(&full, "shader dump: more than 256 programs, later ones are not printed");
+        return;
+    }
+    const size_t n = brr_prog_text(p, BRR_TEXT_ASM, NULL, 0);
+    char* text = (char*)malloc(n + 1);
+    if (!text) return;
+    brr_prog_text(p, BRR_TEXT_ASM, text, n + 1);
+    r->dumped[r->ndumped++] = p->id;
+    fprintf(stderr, "[brr] %s program %016llx:\n%s", kind, (unsigned long long)p->id, text);
+    free(text);
+}
+
+static void dump_decoded(brr* r, const char* kind, int rc, brr_prog* p)
+{
+    static int warned[2][8]; /* per stage, one per BRR_DECODE_* code */
+    if (rc) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "%s program not dumped: %s", kind, brr_prog_error(rc));
+        warn_once(&warned[kind[0] == 'f'][(rc + 4) & 7], msg);
+        return;
+    }
+    dump_one(r, kind, p);
+    brr_prog_free(p);
+}
+
+/* The fragment program at `offset`, fetched in growing windows until the decoder finds its END. Under a tile the
+ * bytes are read as the RSX sees them, as nv0039_tiled reads them. */
+static void dump_fp(brr* r, uint32_t location, uint32_t offset)
+{
+    static int unmapped;
+    const uint32_t wins[] = {256, 1024, 4096, 16384, 65536, brr_policy_default.fp_max_slots * 16u};
+    for (size_t i = 0; i < SDL_arraysize(wins); i++) {
+        const uint32_t win = (uint32_t)SDL_min((uint64_t)wins[i], 0x100000000ull - offset);
+        const int tiled = touches_tile(r, location, offset, win);
+        uint32_t lo = offset, len = win;
+        uint8_t* g = !tiled || tile_window(r, location, offset, win, &lo, &len) ? guest_at(r, location, lo, len, 0)
+                                                                                  : NULL;
+        /* shortcut: a program whose window runs past the end of mapped memory is skipped; upgrade to page-sized
+         * windows when one shows up */
+        if (!g) {
+            warn_once(&unmapped, "a fragment program reaches unmapped guest memory and is not decoded");
+            return;
+        }
+        /* The game may write its program meanwhile: one copy is both what the capture holds and what is decoded. */
+        uint8_t* raw = (uint8_t*)malloc(len);
+        if (!raw) return;
+        memcpy(raw, g, len);
+        if (r->cap) {
+            const uint32_t w[2] = {location, lo};
+            record(r, BRR_REC_MEMORY, w, 2, raw, len);
+        }
+        uint8_t* bytes = tiled ? (uint8_t*)malloc(win) : raw;
+        if (!bytes) {
+            free(raw);
+            return;
+        }
+        if (tiled) view_copy(r, location, raw, lo, len, offset, bytes, win, 1);
+        brr_prog p;
+        const int rc = brr_fp_decode(&p, bytes, win, &brr_policy_default);
+        if (bytes != raw) free(bytes);
+        free(raw);
+        if (rc != BRR_DECODE_NEED_MORE) {
+            dump_decoded(r, "fragment", rc, &p);
+            return;
+        }
+    }
+}
+
+/* At VERTEX_BEGIN_END(prim), when the program store, VP_START_FROM_ID and SHADER_PROGRAM are those of the draw. */
+static void on_begin(void* user, const rsx_dispatch* rsx, u32 prim)
+{
+    static int bad_location;
+    brr* r = (brr*)user;
+    brr_prog p;
+    (void)prim;
+    dump_decoded(r, "vertex", brr_vp_decode(&p, rsx->vp, rsx_dsp_vp_start(rsx), &brr_policy_default), &p);
+    /* Read raw: rsx_dsp_fragment_program reads locations 0 and 3 as local. */
+    const uint32_t v = rsx_dsp_reg(rsx, REG_SHADER_PROGRAM);
+    if (!v) return;
+    if ((v & 3u) - 1u > 1u) {
+        warn_once(&bad_location,
+                  "SHADER_PROGRAM names neither local nor main memory; the fragment program is not decoded");
+        return;
+    }
+    dump_fp(r, (v & 3u) == 2u ? RSX_RAW_LOCATION_MAIN : RSX_RAW_LOCATION_LOCAL, v & ~3u);
+}
+
 /* ---- hooks --------------------------------------------------------------------------------------------------- */
 
 static void hook_method(void* user, uint32_t method, uint32_t arg)
@@ -1973,6 +2075,8 @@ brr* brr_create(const brr_desc* desc)
     SDL_zero(sink);
     sink.user = r;
     sink.clear = on_clear;
+    const char* dump = SDL_getenv("BRR_SHADER_DUMP");
+    if (dump && *dump && strcmp(dump, "0")) sink.begin = on_begin;
     rsx_dispatch_init(r->rsx, &sink);
     seed_reset_state(r->rsx);
     for (uint32_t i = 0; i < 8; i++) r->bound[i] = object_of(libgcm_objects[i]);

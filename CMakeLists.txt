@@ -45,7 +45,8 @@ endif()
 
 # The renderer. It needs nothing from ps3recomp at link time: everything arrives through the hook table and the
 # guest-memory callback, so the replay host and the tests build without ps3recomp.
-add_library(baiser_rsx STATIC src/brr.c src/capture.c src/surface.c)
+add_library(baiser_rsx STATIC src/brr.c src/capture.c src/surface.c src/program.c src/program_text.c src/vp_decode.c
+                              src/fp_decode.c)
 target_include_directories(baiser_rsx PUBLIC include)
 target_link_libraries(baiser_rsx PUBLIC SDL3::SDL3-static PRIVATE brr_rsx_dispatch)
 brr_warnings(baiser_rsx)
@@ -104,6 +105,13 @@ if(BRR_BUILD_TESTS)
     brr_warnings(brr_memory_test)
     add_test(NAME memory COMMAND brr_memory_test)
 
+    # Vertex and fragment program decoding, with no GPU.
+    add_executable(brr_program_test tests/programs.c tests/program_vp.c tests/program_fp.c tests/program_common.c)
+    target_link_libraries(brr_program_test PRIVATE baiser_rsx)
+    target_include_directories(brr_program_test PRIVATE src)
+    brr_warnings(brr_program_test)
+    add_test(NAME programs COMMAND brr_program_test)
+
     # A record whose size wraps in 32 bits must be refused, not read past the end of the file.
     add_test(NAME capture_bad_record COMMAND brr_replay "${_scene_dir}/bad_record.brrc")
     set_tests_properties(capture_bad_record PROPERTIES FIXTURES_REQUIRED scenes PASS_REGULAR_EXPRESSION "is cut short")
@@ -111,6 +119,26 @@ if(BRR_BUILD_TESTS)
     add_test(NAME capture_far_record COMMAND brr_replay "${_scene_dir}/far_record.brrc")
     set_tests_properties(capture_far_record PROPERTIES FIXTURES_REQUIRED scenes
                          PASS_REGULAR_EXPRESSION "is outside RSX memory")
+    # The shader dump on hand-written programs: one of each kind printed, and each refusal named, with no crash.
+    foreach(t dump far noend start target)
+        add_test(NAME ucode_${t} COMMAND brr_replay "${_scene_dir}/ucode_${t}.brrc")
+        set_tests_properties(ucode_${t} PROPERTIES FIXTURES_REQUIRED scenes ENVIRONMENT BRR_SHADER_DUMP=1)
+    endforeach()
+    set(_dump_re "vertex program [0-9a-f]+:.*sca RCP R0\\.xyzw\\+o\\[1\\], R4\\.xxxx.*")
+    string(APPEND _dump_re "fragment program [0-9a-f]+:.*MOVR R0\\.xyzw, k0\\.xyzw")
+    # brr_replay runs the capture twice, each run from "[brr] GPU driver": a second print of a program within one
+    # run (no "GP" between) means the slot-300 draw was not recognised as the program already printed.
+    set(_twice_re "vertex program [0-9a-f]+:([^G]|G[^P])*vertex program [0-9a-f]+:")
+    string(APPEND _twice_re "|fragment program [0-9a-f]+:([^G]|G[^P])*fragment program [0-9a-f]+:")
+    set_tests_properties(ucode_dump PROPERTIES PASS_REGULAR_EXPRESSION "${_dump_re}")
+    set_tests_properties(ucode_dump PROPERTIES FAIL_REGULAR_EXPRESSION "${_twice_re}")
+    set_tests_properties(ucode_far PROPERTIES PASS_REGULAR_EXPRESSION "reaches unmapped guest memory")
+    set_tests_properties(ucode_noend PROPERTIES PASS_REGULAR_EXPRESSION "fragment program not dumped: .*no END within")
+    set_tests_properties(ucode_start PROPERTIES PASS_REGULAR_EXPRESSION "vertex program not dumped: .*past slot 543")
+    # Both stages refuse the draw with the same code: each must say so, under its own name.
+    set(_target_re "vertex program not dumped: a branch or block target lies outside the program.*")
+    string(APPEND _target_re "fragment program not dumped: a branch or block target lies outside the program")
+    set_tests_properties(ucode_target PROPERTIES PASS_REGULAR_EXPRESSION "${_target_re}")
 
     # ps3recomp's own clear scene, through the walker, the hooks and the renderer.
     if(TARGET ps3recomp_host)
