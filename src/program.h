@@ -24,7 +24,7 @@
 enum { BRR_VERTEX, BRR_FRAGMENT };
 
 /* One field per unsettled fact. Defaults and their evidence live only in brr_policy_default (src/program.c); each
- * field's effect is coded in one decoder function. All fields are uint16_t, so BRR_AMB numbers them and the struct
+ * field's effect is coded in the decoder of its stage. All fields are uint16_t, so BRR_AMB numbers them and the struct
  * has no padding. */
 typedef struct brr_policy {
     uint16_t fp_data_slot;     /* BRR_SLOT_*: which FP instructions are followed by a 16-byte constant slot */
@@ -103,7 +103,8 @@ enum {
     BRR_PF_CC = 1u << 11,            /* CC read or written */
     BRR_PF_CONST_INDEXED = 1u << 12, /* VP c[n + A]: the whole constant file is needed */
     BRR_PF_NO_END = 1u << 13,        /* VP ran past slot 543 without END and ends there */
-    BRR_PF_UNSTRUCTURED = 1u << 14,  /* FP blocks overlap, nest past 64, or BRK outside a loop: no markers */
+    BRR_PF_UNSTRUCTURED = 1u << 14,  /* FP blocks overlap, nest past 64, or BRK outside a loop: no markers; refuse
+                                        until a structuring pass exists */
 };
 enum {
     BRR_DECODE_OK = 0,

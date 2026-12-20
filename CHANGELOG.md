@@ -183,3 +183,32 @@
     band boundary, binding and unbinding tiles under targets and during walker writes, in-place format changes, refused
     tiles, tiled `NV0039` copies and tiled captures, verified against `rsx_tile_address`. Two new golden replay scenes
     (`tiled_target`, `tile_after_draw`) test tiled loading and tile changes after a draw.
+- Shader programs: decoders, intermediate form and disassembler (first part of step 3 of the plan). The decoders are
+  internal (`src/`), the public header `include/brr/brr.h` is unchanged, and no draw uses them yet:
+  - the vertex program decoder (`src/vp_decode.c`) reads the RSX's 544-slot transform program store from the slot in
+    `VP_START_FROM_ID`, and decodes only the slots the program can reach through jumps, calls and `END`;
+  - the fragment program decoder (`src/fp_decode.c`) reads the program from guest memory at `SHADER_PROGRAM`, slot by
+    slot, up to the instruction with `END` and its inline-constant slot, if any. It refuses a program with no `END`
+    within 8192 slots;
+  - both decode into one intermediate form (`src/program.h`). Each instruction has an explicit operation, operands in
+    a fixed order, its own precision, saturate and scale, a predicate, and for texture operations a kind (plain,
+    projected, bias, LOD, gradient, bump environment) and a unit. Properly nested fragment `IF`/`ELSE`, `LOOP` and
+    `REP` blocks become block markers; other fragment programs are flagged `UNSTRUCTURED`. Each program keeps the raw
+    words of every decoded slot and lists the inputs, outputs, registers, texture units and constants it uses;
+  - `brr_policy`: one field for each hardware rule that the sources disagree on or leave open, with its default and
+    evidence in `brr_policy_default` (`src/program.c`). Each decoded program has an ambiguity bit per field, set when
+    the field's other setting would decode the program differently. A fragment program also records which other
+    instruction-boundary rules would split it into slots differently (see "Hardware facts" in
+    [docs/plan.md](docs/plan.md));
+  - program identity: a 64-bit FNV-1a hash of a canonical stream of the program, kept for an exact compare. A vertex
+    program is counted from its lowest reached slot, so the same program loaded at another slot gets the same id.
+    Fragment inline constants are left out, because games patch them;
+  - a disassembler (`brr_prog_text`, `src/program_text.c`) with two forms: an assembler-like text, and a
+    field-by-field form that keeps every bit. Both are bounded like `snprintf`;
+  - programs are untrusted input: the decoders never read past the bytes given, bound every loop and allocation, and
+    check every branch and block target. A game that writes its program during a decode cannot make them read or
+    write out of bounds;
+  - the `BRR_SHADER_DUMP` environment variable (off by default; `1` turns it on) prints each new program's text to
+    `stderr` at its first draw, live or in `brr_replay` (see "Shader programs" in [docs/building.md](docs/building.md));
+  - tests: the `programs` test (`brr_program_test`, no GPU) and five replay tests of the dump (`ucode_dump`,
+    `ucode_far`, `ucode_noend`, `ucode_start`, `ucode_target`).

@@ -31,8 +31,8 @@ ctest --test-dir build -C Release
 ```
 
 For single-configuration generators such as Ninja, pass `-DCMAKE_BUILD_TYPE=Release` at configure time and omit
-`--config Release` and `-C Release`. Executables (`brr_replay`, `brr_scenes`, `brr_memory_test`) are written to
-`build/Release/` on multi-configuration generators and to `build/` on single-configuration generators.
+`--config Release` and `-C Release`. Executables (`brr_replay`, `brr_scenes`, `brr_memory_test`, `brr_program_test`)
+are written to `build/Release/` on multi-configuration generators and to `build/` on single-configuration generators.
 
 To build only the renderer library (`baiser_rsx` and `brr_rsx_dispatch`) without `brr_replay`, `brr_scenes` or the
 tests, pass `-DBRR_BUILD_TESTS=OFF`.
@@ -54,8 +54,10 @@ $env:SDL_GPU_DRIVER = "direct3d12"; ctest --test-dir build -C Release
 $env:SDL_GPU_DRIVER = "vulkan"; ctest --test-dir build -C Release
 ```
 
-The sixteen standalone tests pass on both `direct3d12` and `vulkan` in an MSVC build. A `clang-cl` build with
-`ps3recomp` (below) runs eighteen tests: the sixteen standalone tests and two `ps3recomp` tests. All eighteen pass.
+The standalone suite has twenty-two tests. In an MSVC Release build, all twenty-two pass on `direct3d12` and on
+`vulkan`. The program tests (`brr_program_test`) also build with no warnings under `clang-cl /W4`, and run with no
+errors under clang's AddressSanitizer and UndefinedBehaviorSanitizer. A `clang-cl` build with `ps3recomp` (below) runs
+twenty-four tests (the twenty-two standalone tests and two `ps3recomp` tests), and all pass.
 
 ### What the tests check
 
@@ -92,12 +94,21 @@ Key terms used in the tests:
   physical addresses, so the renderer must translate addresses through the tile when reading or writing guest memory.
   A tiled operation's **window** is its linear byte range widened over each touched tile to whole 64-row bands rounded
   out to 64 KB (a four-block bank group) and clamped to that tile.
+- A **vertex program** and a **fragment program** are the game's shaders in the RSX's own machine code
+  (**microcode**). Both are made of 16-byte **slots** of four 32-bit words.
+- The **transform program store** is the RSX's 544-slot memory for vertex programs (slots 0-543). The game uploads
+  slots into it with RSX methods, and the `VP_START_FROM_ID` register names the slot the current vertex program
+  starts at. A fragment program lies in guest memory instead, at the location in the `SHADER_PROGRAM` register.
+- An **inline constant** is a slot of four floats that follows a fragment instruction which reads a constant. A
+  fragment program carries all its constants this way, inside its own microcode.
+- "Shader programs" (below) defines the terms for the decoded programs: the intermediate form, policy fields,
+  ambiguity bits and program identity.
 
-The standalone test suite runs sixteen CTest cases (each `scene_*` test writes its rendered PNG to
+The standalone test suite runs twenty-two CTest cases (each `scene_*` test writes its rendered PNG to
 `<build>/scenes/<name>.png`, and writes `<build>/scenes/<name>.diff.png` on a pixel mismatch):
 
 - **`make_scenes`**: runs `brr_scenes` into `<build>/scenes`, generating the synthetic `.brrc` captures,
-  `bad_record.brrc` and `far_record.brrc` as a CTest setup fixture.
+  `bad_record.brrc`, `far_record.brrc` and the five `ucode_*.brrc` captures as a CTest setup fixture.
 - **`scene_clear`**: one full-surface `1280x720` colour clear (`0xFF101830`), flipped.
 - **`scene_clear_scissor`**: a full-surface clear followed by a second clear bounded by a scissor rectangle.
 - **`scene_clear_clip`**: a full-surface clear followed by a second clear bounded by a surface clip rectangle away
@@ -214,6 +225,38 @@ The standalone test suite runs sixteen CTest cases (each `scene_*` test writes i
   up in 32 bits; `brr_replay` must reject it with `"is cut short"`.
 - **`capture_far_record`**: a crafted capture with a 4-byte `BRR_REC_MEMORY` record at offset `0xFFFFFFFC` in local
   memory (past RSX local memory's 256 MB limit); `brr_replay` must reject it with `"is outside RSX memory"`.
+- **`programs`**: runs `brr_program_test` (`tests/programs.c`, `tests/program_vp.c`, `tests/program_fp.c` and
+  `tests/program_common.c`), which needs no GPU and no capture. It tests the program decoders, the intermediate form,
+  the disassembler and the program identity (see "Shader programs") with:
+  - an encoder written separately from the decoders, from envytools' Curie bit numbering (vertex) and RPCS3's struct
+    layouts (fragment), used as facts only;
+  - the seven vertex instruction words of a real-RSX test (RPCS3 issue #19778), each decoded with the default policy
+    and with each vertex policy field flipped;
+  - each policy field: its default value, and a decode with the field set the other way;
+  - the opcode tables of both stages, row by row;
+  - fragment byte order, the slot walk, flow blocks, and no read past the end of the bytes given;
+  - the field-by-field text, parsed back into the same words;
+  - identity: the same vertex program at another slot, and fragment programs that differ only in their inline
+    constants, must each get the same id;
+  - the text written into every buffer size from 0 to one byte past its full length, with no byte written past the
+    buffer;
+  - random and mutated programs, checked by `check_contract` against the rules listed at the top of `src/program.h`;
+  - four programs assembled by PSL1GHT's `cgcomp` (commit `63bed9b`). Their expected text was written by hand from the
+    words, and their fragment constant offsets are checked against `cgcomp`'s own offset table.
+- **`ucode_dump`**, **`ucode_far`**, **`ucode_noend`**, **`ucode_start`** and **`ucode_target`**: run `brr_replay`
+  with `BRR_SHADER_DUMP=1` (see "Shader programs") on captures written by `tests/scenes.c`, and check its `stderr`:
+  - `ucode_dump`: a draw with a vertex program at slot 10 (a real-RSX `RCP` word, then `END`) and a fragment program
+    with one inline constant, then a draw with the same vertex program at slot 300. Both programs must be printed,
+    and neither may be printed twice in one replay run. This proves the program at slot 300 gets the same id;
+  - `ucode_far`: a fragment program 16 bytes before the end of local memory, with no guest memory recorded there, must
+    give `"reaches unmapped guest memory"`;
+  - `ucode_noend`: a fragment program of 8193 slots with no `END`, one more than the limit, must give
+    `"fragment program not dumped: ... no END within"`;
+  - `ucode_start`: a `VP_START_FROM_ID` past the 544-slot store must give
+    `"vertex program not dumped: ... past slot 543"`;
+  - `ucode_target`: a vertex program that branches to slot 700, and a fragment program whose `IF` ends at an offset
+    that is not on a slot boundary, must each give
+    `"... program not dumped: a branch or block target lies outside the program"`.
 
 ## Synthetic scenes and golden images
 
@@ -276,7 +319,7 @@ Options:
 
 `brr_replay` always replays the capture twice (the second run is headless) and verifies that both runs produce
 byte-identical frames. It sets `capture_path` to `""`, so a replay never records a new capture even if `BRR_CAPTURE`
-is set.
+is set. With `BRR_SHADER_DUMP=1`, it prints the capture's shader programs (see "Shader programs").
 
 Golden comparison checks the RGB channels only; `brr_read_frame` (in [include/brr/brr.h](../include/brr/brr.h)) forces
 alpha to `255` on readback. When dimensions match and any pixel differs in R, G or B by more than `N`, `brr_replay`
@@ -408,11 +451,11 @@ starts.
   from the last look. The result is the same, but each check costs a read of the whole target, and a capture records
   all of that memory at each check (see "Recording and inspecting capture files").
 
-## Current status (step 1 and the first five parts of step 2)
+## Current status (step 1, the first five parts of step 2 and the first part of step 3)
 
-Step 1 ("Skeleton" in [docs/plan.md](plan.md)) and the first five parts of step 2 ("Render targets and memory":
-colour targets, depth and stencil targets, swizzled render targets, `NV0039` copies and subchannel bindings, then tiled
-main memory) implement the following.
+Step 1 ("Skeleton" in [docs/plan.md](plan.md)), the first five parts of step 2 ("Render targets and memory": colour
+targets, depth and stencil targets, swizzled render targets, `NV0039` copies and subchannel bindings, then tiled main
+memory) and the first part of step 3 ("Shaders": the program decoders) implement the following.
 
 - FIFO subchannel tracking via `SET_OBJECT` (method 0) across all eight subchannels, starting from the default
   bindings of `libgcm` (the PS3's low-level RSX graphics library; see "Subchannel bindings and NV0039 copies").
@@ -431,6 +474,8 @@ main memory) implement the following.
   SDL3 texture format chosen for its RSX format (see "Colour formats", "Depth formats", "Swizzled surfaces" and "Tiled
   main memory"). Only a clear creates a target.
 - Flips and present for up to 8 display buffers, each up to `4096x4096` (see "Display buffers").
+- Decoders for the game's vertex and fragment programs, with a disassembler. They run only for the `BRR_SHADER_DUMP`
+  debug dump and in the tests; no draw uses them yet (see "Shader programs").
 
 ### Render targets and guest memory
 
@@ -763,6 +808,155 @@ Known limits of tiled main memory:
 - Tiled `NV0039` copies of very many short lines are slow because each source and destination line goes through the
   tile address formula separately.
 
+### Shader programs
+
+The RSX runs two kinds of shader program, both written in its own microcode of 16-byte slots (four 32-bit words):
+
+- A **vertex program** runs from the **transform program store**, a 544-slot memory on the RSX (slots 0-543). The
+  game uploads slots into the store with RSX methods, and writes the slot to start at into `VP_START_FROM_ID`.
+- A **fragment program** is read from guest memory. Bits 0-1 of `SHADER_PROGRAM` name the memory (1 local, 2 main),
+  and the other bits give the byte offset. Its constants are **inline constants**: each is a slot of four floats
+  placed right after the instruction that reads it.
+
+The renderer decodes both kinds into one **intermediate form** (`src/program.h`): a list of instructions in which
+every encoding detail is already worked out, so that code reading it never looks at raw bits. The later parts of step
+3 are to read this form: the HLSL emitter, the interpreter shader (one generic shader that runs any program until its
+compiled shader is ready) and the disk cache. Nothing draws with the form yet. Today the decoders run only for the
+`BRR_SHADER_DUMP` debug dump (below) and in the tests.
+
+- **Vertex programs.** `brr_vp_decode` starts at the slot in `VP_START_FROM_ID`. It decodes only the slots the
+  program can reach: it follows jumps and calls and stops at `END`. A program that reaches slot 543 without `END`
+  ends there and is flagged `NO_END`. A start past slot 543, or a branch to a slot past it, refuses the program: the
+  decoder returns an error code and no program.
+- **Fragment programs.** `brr_fp_decode` takes the bytes its caller fetched from `SHADER_PROGRAM`. It walks them slot
+  by slot to the instruction with `END`, plus that instruction's inline-constant slot if it has one. If the bytes run
+  out first, it returns `BRR_DECODE_NEED_MORE`, and the caller fetches more and calls again. It refuses a program with
+  no `END` within 8192 slots. It also refuses an `IF`, `LOOP` or `REP` whose offsets are not on a slot boundary, do
+  not point forward, or point past the end of the program.
+- **The intermediate form.** Each instruction has an explicit operation, its operands in a fixed order for that
+  operation, its own precision, saturate and scale, a predicate (the condition under which it writes), and, for
+  texture operations, a kind (plain, projected, bias, LOD, gradient or bump environment) and a texture unit.
+  Properly nested fragment `IF`/`ELSE`, `LOOP` and `REP` blocks become block markers. A fragment program whose blocks
+  overlap, nest deeper than 64, or break outside a loop gets no markers and is flagged `UNSTRUCTURED`. A vertex jump
+  or call keeps its target instruction. Each program also keeps the raw words of every decoded slot, and lists the
+  inputs, outputs, registers, texture units and constants it uses.
+- **Policy fields.** Some hardware rules are unsettled: the sources disagree on them or say nothing, and no PS3 test
+  has decided them. Each such rule is one field of `brr_policy`, and each field's default and evidence live in one
+  place, `brr_policy_default` (`src/program.c`). A later hardware result then changes one default, and nothing
+  outside the decoders depends on the choice. "Hardware facts" in [docs/plan.md](plan.md) lists every field.
+- **Ambiguity bits.** Each decoded program carries one **ambiguity bit** per policy field. The bit is set when the
+  field's other setting would decode this program differently, so the program depends on an unsettled rule. A
+  fragment program also records which of the other instruction-boundary rules (`fp_data_slot`'s alternatives) would
+  split its bytes into slots differently.
+- **Identity.** Each program gets an **id**: a 64-bit FNV-1a hash of a **canonical stream** (canon), a copy of the
+  program's words in a form that drops what should not tell two programs apart. The stream is kept so that two
+  programs with the same id can be compared exactly; the dump compares ids only. The vertex stream counts slots from
+  the program's lowest reached slot, so the same program loaded at another slot, with its branch targets moved to
+  match, gets the same id. (A program flagged `INDIRECT` is counted from slot 0 instead.) The fragment stream leaves
+  out inline constants, because games patch them, and a constant change must not count as a new program. The policy
+  values are not hashed, but a field that changes which slots belong to a program, or where its branches go, changes
+  the stream and so the id.
+- **Text.** `brr_prog_text` (`src/program_text.c`) writes a program as assembler-like text (`BRR_TEXT_ASM`) or field
+  by field (`BRR_TEXT_FIELDS`). The field-by-field form keeps every bit, so a parser can rebuild each slot's words
+  from it. Both forms write at most the buffer size they are given and return the full length, as `snprintf` does.
+- **Untrusted input.** The decoders treat a program as untrusted input. They never read past the bytes they are given.
+  Every loop and allocation has a fixed limit, and every branch and block target is checked. The vertex decoder copies
+  the store once on entry. The fragment decoder walks the bytes to find the program's slots, then copies them once;
+  the rest of the decode reads only that copy and the slot map from the walk. A game that writes its program during
+  a decode therefore cannot make either decoder read or write out of bounds.
+
+#### The shader dump (`BRR_SHADER_DUMP`)
+
+The shader dump prints the programs a game or a capture draws with, as text, so a developer can see what the
+decoders make of them. Set the environment variable `BRR_SHADER_DUMP` to `1` before the game or `brr_replay` starts;
+the renderer reads it once, in `brr_create`. Any non-empty value other than `0` turns it on:
+
+```sh
+BRR_SHADER_DUMP=1 brr_replay capture.brrc
+```
+
+On Windows PowerShell:
+
+```powershell
+$env:BRR_SHADER_DUMP = "1"; brr_replay capture.brrc
+```
+
+At the start of each draw (a `VERTEX_BEGIN_END` method with a non-zero primitive), the renderer then decodes that
+draw's vertex and fragment programs with the default policy. It prints each program whose id it has not printed
+before to `stderr`, up to 256 programs. For example, the `ucode_dump` test prints:
+
+```text
+[brr] vertex program 1946fbf83f506907:
+vp start 10 slots 2 ins 2 id 1946fbf83f506907
+flags -
+ambiguous -
+in -
+out o[1].xyzw
+tex -
+const -
+   0  10   sca RCP R0.xyzw+o[1], R4.xxxx  ; 001f9c6c 1000000d 8486c343 623e0004
+   1  11   END  ; 00000000 00000000 00000000 00000001
+[brr] fragment program ea371603b2a582bb:
+fp slots 2 size 32 ins 1 id ea371603b2a582bb
+flags -
+ambiguous -
+slot rules -
+in -
+tex -
+const k0@0x0010
+   0  0    MOVR R0.xyzw, k0.xyzw  ; 01001e01 1c9dc802 00000000 00000000
+     data 1  (0.5, 0.25, 1, 0)  ; 3f000000 3e800000 3f800000 00000000
+```
+
+How to read the output:
+
+- The `[brr]` line names the stage and gives the program's id.
+- The next line gives, for a vertex program, its start slot, its slot count, its instruction count and the id again.
+  For a fragment program it gives the slot count, the size in bytes, the instruction count and the id.
+- `flags` lists the program's flags, such as `GOTO`, `INDIRECT`, `NO_END` or `UNSTRUCTURED` (`BRR_PF_*` in
+  `src/program.h`).
+- `ambiguous` lists the policy fields whose ambiguity bits are set. `slot rules` (fragment only) lists the other
+  instruction-boundary rules that would split the bytes into slots differently.
+- `in`, `out` (vertex only), `tex` and `const` list the inputs, outputs, texture units and constants the program uses.
+  `k0@0x0010` means inline constant 0, at byte offset `0x10` from `SHADER_PROGRAM`.
+- Each instruction line gives the instruction's index, its slot, the instruction, and that slot's four words after
+  the `;`. A vertex slot number counts in the store; a fragment slot number counts from the program's first slot.
+- A `data` line is an inline-constant slot: its slot number, its four values as floats, and its four words.
+- `-` means none.
+
+What else to know about the dump:
+
+- **Refused programs.** A program that does not decode is not printed. The renderer prints a one-time warning for
+  each stage and reason instead, such as `[brr] vertex program not dumped: a vertex program starts past slot 543`.
+  Three more cases each get their own one-time warning: a `SHADER_PROGRAM` whose bits 0-1 name neither local nor main
+  memory, a fragment program that reaches unmapped guest memory, and more than 256 programs. A `SHADER_PROGRAM` of 0
+  means the draw has no fragment program, and prints nothing.
+- **Guest memory.** The renderer does not know a fragment program's length before it decodes it. It reads the
+  program in growing windows (256 bytes, then 1 KB, 4 KB, 16 KB, 64 KB and 128 KB, which is 8192 slots) until the
+  decoder finds `END`. Where the window lies over a tile in main memory, it is read through the tile, as the RSX sees
+  it. Each window is copied once, and that copy is both what is decoded and what a capture records. So
+  `brr_replay` of that capture, with the variable set, prints the same programs.
+- **Replay.** `brr_replay` replays each capture twice, so it prints each program once per run, twice in all.
+- **Off by default.** With the variable unset, empty or `0`, the renderer installs no draw callback and reads no
+  guest memory for the dump.
+- **Cost.** With the dump on, the renderer decodes both programs at every draw, not only for new programs. If a
+  capture is recording at the same time, every draw records the fragment program's windows again, so the capture
+  grows quickly. Use the dump for debugging only.
+- **Use.** Run a capture through `brr_replay` with the variable set to see which of its programs depend on which
+  unsettled rules (the `ambiguous` and `slot rules` lines). Captures from a game contain game data and must not be
+  committed to this repository.
+
+Known limits of shader programs:
+
+- A vertex program that jumps through the address register (scalar op `0x08`) is flagged `INDIRECT`, because the
+  decoder cannot follow such a jump, so its walk may miss slots. A fragment program whose blocks do not nest is
+  flagged `UNSTRUCTURED`. Both still decode now; the later parts of step 3 are to refuse them, unstructured fragment
+  programs until a structuring pass exists.
+- What fragment `CAL` does is unknown. A program that uses it is flagged `UNKNOWN` (an op of unknown meaning), and
+  the later parts of step 3 are to refuse it too.
+- The dump skips a fragment program when its read window runs past the end of mapped guest memory, even if the
+  program itself ends before that point.
+
 ### Not implemented yet
 
 - `G8B8` surfaces.
@@ -773,7 +967,9 @@ Known limits of tiled main memory:
   (`ps3recomp` passes local display buffers only, so this can occur only in hand-made captures).
 - Depth targets on a GPU backend that accepts neither DXIL nor SPIR-V shaders, such as Metal (see "Depth formats").
 - Clears of only some colour channels.
-- Draws, textures, shaders and occlusion queries.
+- Draws, textures and occlusion queries.
+- Shaders, beyond decoding (see "Shader programs"): the HLSL emitter, DXC, the interpreter shader, the disk cache,
+  tracking program changes, filling the constant buffers, and linking vertex outputs to fragment inputs.
 - The 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) on the GPU. In `ps3recomp` they stay walker CPU copies, which
   reach the renderer through the `guest_read` and `guest_wrote` hooks.
 - `NV0039` copies on the GPU (currently made by the renderer on the CPU; see "Subchannel bindings and NV0039 copies").
