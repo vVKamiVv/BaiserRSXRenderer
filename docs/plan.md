@@ -1,9 +1,9 @@
 # Plan
 
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
-order. Step 1 (the skeleton) and the first five parts of step 2 (colour targets, depth and stencil targets, swizzled
-render targets, NV0039 memory-to-memory copies and FIFO subchannel bindings, then tiled main memory) are done; see
-[building.md](building.md) for how to build and test them.
+order. Step 1 (the skeleton), the first five parts of step 2 (colour targets, depth and stencil targets, swizzled
+render targets, NV0039 memory-to-memory copies and FIFO subchannel bindings, then tiled main memory) and the first
+part of step 3 (the shader program decoders) are done; see [building.md](building.md) for how to build and test them.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
 References under `port/` are to [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) at `1b95f51`.
@@ -158,6 +158,11 @@ devices, and the occlusion count was exact on both:
   not used.
   - Reason: ps3recomp's translators decode and print HLSL in one pass, and later features are patched into the
     generated text.
+  - Some hardware rules are unsettled: the sources disagree on them or say nothing, and no PS3 test has decided
+    them. Each such rule is one field of `brr_policy`, with its default and evidence in one place,
+    `brr_policy_default` (`src/program.c`). Only the decoders apply these rules, so nothing that reads the
+    intermediate form looks at raw bits. Each decoded program carries an ambiguity bit per field, set when the
+    field's other setting would decode that program differently (see "Hardware facts").
 - **RSX rules the translators follow:**
   - Each H register is half of an R register.
   - Each instruction can have its own precision (fp32, fp16, fx12, fx9).
@@ -191,8 +196,9 @@ devices, and the occlusion count was exact on both:
 - **Constants.** A fragment program carries its constants inside its microcode. The renderer puts them in a buffer
   and leaves them out of the program's hash, so a constant change never forces a recompile.
 - **Compiling never blocks drawing.** Programs compile off the command-buffer thread. Until a program is ready, an
-  interpreter shader draws with it: one generic shader that runs the program's microcode. Compiled shaders go into
-  a disk cache.
+  interpreter shader draws with it: one generic shader that runs the program's intermediate form, in a packed
+  encoding, rather than its microcode. The interpreter then needs no decoding rules of its own; they all stay in the
+  decoder. Compiled shaders go into a disk cache.
 
 ### Window and extras
 
@@ -261,7 +267,27 @@ the render targets' contents at the start of the frame.
        formats (see "Open questions"). Until then, the 2D engines stay CPU copies made by `ps3recomp`'s walker
        (reported to the renderer through the `guest_read` and `guest_wrote` hooks), and `NV0039` runs on the CPU in
        this renderer.
-3. **Shaders.** The decoder, the intermediate form, the emitter, the interpreter fallback and the disk cache.
+3. **Shaders (under way).**
+   - Done (see "Shader programs" in [building.md](building.md)):
+     - the vertex program decoder: it reads the RSX's 544-slot transform program store from the slot in
+       `VP_START_FROM_ID`, and decodes only the slots the program can reach through jumps, calls and `END`;
+     - the fragment program decoder: it reads the program from guest memory at `SHADER_PROGRAM`, slot by slot, to
+       `END` and its inline-constant slot, and refuses a program with no `END` within 8192 slots (`fp_max_slots`);
+     - one intermediate form for both stages (`src/program.h`). It keeps every decoded slot's raw words and lists the
+       resources each program uses;
+     - `brr_policy`, one field per unsettled hardware rule, and an ambiguity bit per field on every decoded program;
+     - the program identity: a 64-bit FNV-1a hash of a canonical stream of the program. The stream leaves fragment
+       inline constants out and counts a vertex program from its lowest reached slot;
+     - a disassembler with two forms: an assembler-like text, and a field-by-field form that keeps every bit;
+     - the `BRR_SHADER_DUMP` debug switch, which prints each new program at its first draw, live or in `brr_replay`.
+   - Left:
+     - the HLSL emitter, DXC, the interpreter shader and the disk cache;
+     - drawing, tracking program changes, filling the constant buffers, and linking vertex outputs to fragment
+       inputs;
+     - refusing the programs the decoders only flag now: vertex programs that jump through the address register
+       (scalar op `0x08`, flagged `INDIRECT`), fragment programs whose blocks do not nest (`UNSTRUCTURED`), and
+       fragment programs that use `CAL`, whose meaning is unknown (`UNKNOWN`). Unstructured fragment programs are
+       refused until a structuring pass exists.
 4. **Textures.**
    - Every format, with swizzled and tiled layouts.
    - LOD bias and anisotropic filtering.
@@ -278,6 +304,13 @@ recorded on a real PS3 and posted on GitHub, and RPCS3 changes that fixed games.
 default follows what RPCS3's or Mesa's source does, read for the facts only. Each fact is coded in one place, with a
 test pinned to the current default, so a later hardware result changes one place.
 
+The rows marked `brr_policy` are the shader program rules that are still unsettled. Each row lists its fields in the
+same order in both cells. The default comes first; where the field has one other setting, it follows in brackets.
+All their defaults are set in `brr_policy_default` (`src/program.c`). Each field's effect is coded in the decoder of
+its stage, in the functions the row names. W0-W3 are the four 32-bit words of a fragment program slot, and D0-D3
+those of a vertex program slot, as the decoders hold them (`words` in `src/program.h`). A vertex slot can hold one
+op for the vector unit and one for the scalar unit; a flow op (branch, call or return) takes the scalar unit's place.
+
 | Fact | Default | Evidence |
 |---|---|---|
 | 24-bit float depth | E8M16 with bias 127: the fp32 bits shifted right by 7. Depth values above 1 are stored. A clear stores the clear value's bits unchanged. Coded in `brr_depth_to_host` (`src/surface.c`) and `src/shaders/pack.frag.hlsl`; pinned by `tests/memory.c`. | The PS3 output of a depth-format test, posted on RPCS3 issue #19726. RPCS3 PR #19758 changed RPCS3 to match it. |
@@ -291,6 +324,13 @@ test pinned to the current default, so a later hardware result changes one place
 | Anti-aliasing sample positions | Unknown. Anti-aliased surfaces are drawn supersampled, one pixel per sample, instead of with host MSAA. The positions go in one table. | None recorded |
 | Subchannel bindings | `SET_OBJECT` (method 0) binds a 32-bit object handle to one of the eight FIFO subchannels `(method >> 13) & 7`. Until a `SET_OBJECT` arrives, `libgcm`'s initial bindings apply: 0 `NV4097` (`0x31337000`), 1 `NV0039` (`0x31337303`), 2 unbound, 3 `NV3062` (`0x313371C3`), 4 `NV309E` (`0x31337A73`), 5 `NV308A` (`0x31337808`), 6 `NV3089` (`0x3137AF00`), 7 the driver object (`0xCAFEBABE`). Binding an unknown handle with `SET_OBJECT` prints a one-time warning on `stderr`, and later methods on that subchannel are ignored. Coded in `libgcm_objects`, `object_of` and `hook_method` (`src/brr.c`); pinned by `tests/memory.c`. | RPCS3's reset image (`rpcs3/Emu/RSX/rsx_methods.cpp`, read for facts only); PSL1GHT's `librsx` uses the same subchannels. No PS3 test recorded. |
 | NV0039 (memory to memory) | `BUFFER_NOTIFY` (`0x0328`) copies `LINE_COUNT` (`0x0320`) lines of `LINE_LENGTH` (`0x031C`) bytes from `OFFSET_IN` (`0x030C`) to `OFFSET_OUT` (`0x0310`), lines signed `PITCH_IN` (`0x0314`) and `PITCH_OUT` (`0x0318`) bytes apart. `FORMAT` (`0x0324`) bits 0-7 set the source byte stride and bits 8-15 the destination byte stride (1-4: one byte read every in-stride bytes, one written every out-stride bytes). `DMA_IN` (`0x0184`) and `DMA_OUT` (`0x0188`) accept `0xFEED0000` (local) or `0xFEED0001` (main), reset to main in and local out. Overlapping source and destination copy as if the whole source were read first. Zero `LINE_LENGTH` or `LINE_COUNT` does nothing. Non-memory DMA handles, strides outside 1-4, over 64 MB copied (`LINE_LENGTH * LINE_COUNT`), a source or destination byte span over 64 MB, or spans outside the 4 GB offset range skip the copy with a one-time warning; unmapped guest memory skips it with a separate one-time warning. Coded in `nv0039_copy` and `brr_create` (`src/brr.c`); pinned by `tests/memory.c` and `tests/scenes.c`. | Method offsets, reset DMAs, signed pitches, byte strides and overlap buffering: RPCS3 (`rpcs3/Emu/RSX/NV47/HW/nv0039.cpp` and `rsx_methods.cpp`, read for facts only). Split limits (at most 2047 lines of at most `0x3FFFFF` bytes, pitches within `+-32768`): PSL1GHT's `rsxSetTransferData`. No PS3 test recorded. |
+| Fragment program slots and offsets (`brr_policy`) | `fp_data_slot` = `TYPE2_ALU`: a 16-byte inline-constant slot follows each instruction that is not a flow op and has a source field of type 2 (constant). The decoder also tries the three other rules on every program: `TYPE2_ALU_NOFENCE` (not after `FENCT` or `FENCB` either), `READ` (only when a source the op reads is of type 2) and `TYPE2_ANY` (after flow ops too). `fp_branch_base` = `START`: the dword offsets of `IF`, `LOOP`, `REP` and `CAL` count from the program's first slot (`FIRST_OP`: from the first slot that is not a `NOP`). `fp_max_slots` = 8192: a program with no `END` within 8192 slots is refused. The field is clamped to 1-16384. Coded in `fp_takes_slot`, `fp_scan`, `fp_offset_to_slot` and `brr_fp_decode` (`src/fp_decode.c`); pinned by `tests/program_fp.c` and `tests/program_common.c`. | `fp_data_slot`: RPCS3's `ProgramStateCache.cpp`, whose `NOP` case is marked "verified on real hardware", and cgcomp's `compilerfp.cpp`. `fp_branch_base`: Mesa's `nvfx_fragprog.c` and cgcomp count from slot 0; RPCS3's start finder skips leading `NOP`s. `fp_max_slots`: Mesa's `nv30_screen.c` caps a fragment program at 4096 instructions, and each may carry a constant slot. RPCS3 read for facts only. No PS3 test recorded. |
+| Fragment program fields (`brr_policy`) | `fp_cc_select` = 1: W1 bit 30 selects the condition register written (CC0 or CC1), and W1 bit 31 the one read. The absolute-value bits of sources 1 and 2 are W2 bit 18 and W3 bit 18. (0: W1 bits 30 and 31 are those absolute-value bits, and only CC0 exists.) `fp_src_prec` = 0: three 3-bit source precision fields, in W2 bits 19-21, 22-24 and 25-27 (1: one 2-bit field, in W2 bits 19-20). Coded in `fp_src`, `fp_dest` and `fp_pred` (`src/fp_decode.c`); pinned by `tests/program_fp.c` and `tests/program_common.c`. | `fp_cc_select`: current Mesa, cgcomp and RPCS3's `RSXFragmentProgram.h`; older Mesa put the absolute-value bits at W1 bits 30 and 31. `fp_src_prec`: RPCS3's `RSXFragmentProgram.h` has three fields; Mesa's `nvfx_shader.h` has one. RPCS3 read for facts only. No PS3 test recorded. |
+| Fragment program behaviour (`brr_policy`) | `fp_mask0_all` = 0: a write mask of 0 writes nothing (1: it writes xyzw). `fp_lod_src1` = 1: the LOD of `TXL` and the bias of `TXB` come from source 1's x (0: from source 0's w). `fp_any_lane` = 1: flow ops and `KIL` pass when any lane of the condition swizzle passes (0: only the first lane counts). `fp_loop_signed` = 1: the `LOOP` increment, W2 bits 19-26, is signed (0: unsigned). Coded in `fp_dest`, `fp_reads`, `fp_tex_operands`, `fp_pred` and `fp_flow_fields` (`src/fp_decode.c`); pinned by `tests/program_fp.c` and `tests/program_common.c`. | `fp_mask0_all`: RPCS3's interpreter, and the vertex scalar case a real RSX settled (last row); RPCS3's decompiler and ps3recomp write xyzw. `fp_lod_src1`: RPCS3's `GLSLCommon.cpp` and ps3recomp; Mesa's `nvfx_fragprog.c` uses source 0's w. `fp_any_lane`: RPCS3's `FragmentProgramDecompiler.cpp`; ps3recomp tests the first lane. `fp_loop_signed`: RPCS3's `FragmentProgramDecompiler.cpp`; ps3recomp reads the increment as unsigned. RPCS3 read for facts only. No PS3 test recorded. |
+| Vertex program conditions (`brr_policy`) | `vp_cc_rule` = `RPCS3`: a unit with no temp destination writes its result to the condition register in two cases. Either D0's output field is none (`0x1F`) and D0 bit 14 or bit 29 is set, or the output field names an output that the other unit owns. (`ENVY`: the unit writes it when D0 bit 14 is set and D0 bit 29 names the unit, 1 for vector and 0 for scalar.) `vp_test_scalar` = 1: the condition test that D0 bit 13 turns on also predicates the scalar unit's writes (0: the vector unit's only). `vp_fl_drops` = 0: a condition of `FL` with D0 bit 13 clear does not drop a slot's writes (1: it drops them). `vp_branch_test` = 1: flow ops test the condition even with D0 bit 13 clear (0: they are then unconditional). `vp_any_lane` = 1: flow ops pass when any lane of the condition swizzle passes (0: only the first lane counts). Coded in `vp_cc` and `vp_pred` (`src/vp_decode.c`); pinned by `tests/program_vp.c` and `tests/program_common.c`. | `vp_cc_rule`: RPCS3's `VertexProgramDecompiler.cpp`; envytools' `isa.rst` gives the `ENVY` rule. `vp_test_scalar`: RPCS3's decompiler and ps3recomp; RPCS3's interpreter does not predicate the scalar unit. `vp_fl_drops`: RPCS3's interpreter and ps3recomp; RPCS3's decompiler drops the writes. `vp_branch_test`: RPCS3's `GetCond`, and ps3recomp's translator, whose notes say every branch in the programs it translated has D0 bit 13 clear and a real condition. `vp_any_lane`: NVIDIA's NV_vertex_program2 spec and RPCS3; ps3recomp tests the first lane. RPCS3 read for facts only. No PS3 test recorded. |
+| Vertex program branches (`brr_policy`) | `vp_target_bit9` = 1: on flow ops, D0 bit 23 is bit 9 of the branch target (0: targets have 9 bits). `vp_target_rel` = 0: targets are absolute slots of the 544-slot store (1: they count from `VP_START_FROM_ID`). `vp_end_branch` = 0: a slot with `END` ends the program even when its branch is taken (1: execution goes on at the target). Coded in `vp_target` and `vp_slot` (`src/vp_decode.c`); pinned by `tests/program_vp.c` and `tests/program_common.c`. | `vp_target_bit9`: RPCS3's `RSXVertexProgram.h`, and 544 slots need 10 bits; Mesa and cgcomp use 9. `vp_target_rel`: Mesa's `nv30_vertprog.c` and cgcomp patch in absolute slots, and RPCS3 reads them as absolute. `vp_end_branch`: RPCS3's interpreter; NV_vertex_program2 goes on at the target. RPCS3 read for facts only. No PS3 test recorded. |
+| Vertex program writes (`brr_policy`) | `vp_snapshot` = 0: in a slot where both units have an op, the vector op runs first, and the scalar or flow op sees its writes (1: both read their sources before either writes). `vp_sca_mov_rep` = 1: scalar `MOV` copies the first lane of its source swizzle to all four lanes, as `RCP` does (0: it keeps the swizzle). `vp_vec_dual` = 1: a vector op with both a temp and an output destination writes both (0: the output only). `vp_vec_mask0_all` = 0: a vector write mask of 0 writes nothing (1: it writes xyzw). `vp_txl_lod_w` = 0: vertex `TXL` samples LOD 0 (1: the LOD is source 0's w). `vp_txl_out` = 0: `TXL` with no temp destination writes no output either (1: it writes the output). `vp_arl_d024` = 0: `ARL` writes the address register named by D0 bits 15-20 (1: the one named by D0 bit 24). Coded in `vp_slot`, `vp_alu` and `vp_dests` (`src/vp_decode.c`); pinned by `tests/program_vp.c` and `tests/program_common.c`. | `vp_snapshot`: RPCS3 and ps3recomp run the vector op first; envytools reads both before either writes. `vp_sca_mov_rep`: RPCS3's interpreter and ps3recomp; on a real RSX the scalar unit spreads `RCP`'s first lane (RPCS3 issue #19778). `vp_vec_dual`: RPCS3's decompiler and interpreter; inferred only, because Mesa never encodes such an op. `vp_vec_mask0_all`: inferred from the scalar case a real RSX settled (RPCS3 issue #19778); RPCS3's `GetMask` writes xyzw. `vp_txl_lod_w`: RPCS3's `GLSLCommon.cpp` uses LOD 0; NV_vertex_program3 uses source 0's w. `vp_txl_out`: the only `TXL` run on a real RSX wrote no output (RPCS3 issue #19778); RPCS3 writes it. `vp_arl_d024`: Mesa's `nvfx_vertprog.c` and RPCS3; ps3recomp uses D0 bit 24. RPCS3 read for facts only. |
+| Vertex program facts a real RSX settled | The scalar unit writes its temp and its output together. A scalar write mask of 0 writes nothing. `TXL` with a temp destination writes no output. The scalar temp field is 6 bits, and `0x3F` means no temp. Scalar ops read the first lane of their source swizzle. `EXP` and `LOG` write a different value to each lane. These are fixed rules in `src/vp_decode.c`, not `brr_policy` fields. Pinned by `tests/program_vp.c`, which decodes the seven real-RSX instruction words with the default policy and with each vertex policy field flipped. | A 4479-case vertex instruction test run on a real RSX (RPCS3 issue #19778). Its cases use seven distinct instruction words. |
 
 ## Open questions
 
@@ -303,8 +343,6 @@ test pinned to the current default, so a later hardware result changes one place
     whether the hardware lays out pixels using the `2^lw` x `2^lh` size (this renderer's default) or the clip size
     (what RPCS3 takes as the size); Mesa's nv30 driver sets both to the same power of two, so no source settles it;
   - swizzled render targets with texels wider than 4 bytes;
-  - what bits 14 and 29 of a vertex instruction's D0 word do to the condition codes. Their meanings come only from
-    envytools' field names and from how Mesa's nv30 driver sets them;
   - the anti-aliasing sample positions;
   - how a G8B8 colour surface lies in guest memory;
   - what CLEAR_SURFACE writes to the two float colour formats (F_W16Z16Y16X16, F_W32Z32Y32X32), whose pixels are
@@ -315,6 +353,41 @@ test pinned to the current default, so a later hardware result changes one place
     whether the 2047-line and `0x3FFFFF`-byte limits are `libgcm`'s own split limits;
   - how `NV3089` (scaled image copies) applies its clip rectangle, where it samples within a source pixel, how it
     filters and how it converts between formats: `ps3recomp`'s walker and RPCS3 do these differently.
+- Program facts no recorded test covers yet, one per `brr_policy` field (see "Hardware facts"), with the PS3 test that
+  would settle each. Each test draws with the program and reads the result back as a colour:
+  - `fp_data_slot`: an instruction with a type-2 source field it does not read, a flow op with one, and `FENCT` and
+    `FENCB` with one, each followed by a slot that does something visible if it runs as an instruction;
+  - `fp_branch_base`: a program that starts with `NOP` slots, then an `IF` whose offsets lead to different colours
+    when counted from slot 0 or from the first instruction;
+  - `fp_cc_select`: an instruction with W1 bit 30 or 31 set and a negative source, which shows whether the source's
+    absolute value is taken or the other condition register is written or tested;
+  - `fp_src_prec`: a source read with W2 bits 22-27 set, using values whose fp16 or fixed-point rounding differs from
+    fp32;
+  - `fp_mask0_all`: an instruction with write mask 0 into a register that a later instruction outputs;
+  - `fp_lod_src1`: `TXL` and `TXB` with different values in source 0's w and source 1's x, on a texture with a
+    different colour at each mip level;
+  - `fp_any_lane`: an `IF` and a `KIL` whose condition passes in a later lane of the swizzle but not in the first;
+  - `fp_loop_signed`: a `LOOP` with an increment of 255, which counts down if the increment is signed;
+  - `fp_max_slots`: programs of growing length with `END` in the last slot, to find the longest one the RSX runs;
+  - `vp_cc_rule`: vertex instructions with each combination of D0 bits 14 and 29, with and without a temp
+    destination, followed by a write predicated on the condition register;
+  - `vp_test_scalar`: a scalar op with D0 bit 13 set and a condition that fails;
+  - `vp_fl_drops`: a slot with condition `FL` and D0 bit 13 clear;
+  - `vp_branch_test`: a branch with D0 bit 13 clear and a condition that fails;
+  - `vp_any_lane`: a branch whose condition passes in a later lane of the swizzle but not in the first;
+  - `vp_target_bit9`: a branch to a slot at 512 or above, with D0 bit 23 set;
+  - `vp_target_rel`: a program loaded at a non-zero `VP_START_FROM_ID`, with a branch whose target lands somewhere
+    visible when counted either way;
+  - `vp_snapshot`: a slot whose scalar op reads the temp its vector op writes;
+  - `vp_end_branch`: a slot with `END` and a taken branch;
+  - `vp_sca_mov_rep`: a scalar `MOV` with an identity swizzle from a source whose lanes differ;
+  - `vp_vec_dual`: a vector op with both a temp and an output destination, followed by a read of the temp;
+  - `vp_vec_mask0_all`: a vector op with write mask 0;
+  - `vp_txl_lod_w`: a vertex `TXL` whose source 0 has a non-zero w, on a texture with a different value at each mip
+    level;
+  - `vp_txl_out`: a `TXL` with no temp destination and an output;
+  - `vp_arl_d024`: an `ARL` whose D0 bits 15-20 and D0 bit 24 name different address registers, followed by an
+    indexed constant read through each.
 
   A PSL1GHT test program can cover these. RPCS3 can run it to check the program itself. Only a run on a real PS3,
   once one is available, settles the facts.
@@ -326,6 +399,12 @@ behind each reused idea. Any code copied from it goes in its own file with its M
 
 Tables copied from Mesa's nv30 driver (MIT) go in their own files, with the MIT notice and the Mesa commit they came
 from. RPCS3 (GPL-2.0) is read for design and hardware facts only; none of its code is copied.
+
+The shader program decoders take their field positions and opcodes, as facts, from Mesa's nv30 headers
+(`nvfx_shader.h`, `nv40_vertprog.h`), envytools' `xf/isa.rst`, cgcomp, and RPCS3's `RSXFragmentProgram.h` and
+`RSXVertexProgram.h`. No Mesa, envytools, cgcomp or RPCS3 code is copied. In the tests, `tests/programs_cgcomp.h`
+holds instruction words that PSL1GHT's cgcomp (MIT, commit `63bed9b`) assembled from assembly text written for this
+repository, and `tests/program_vp.c` holds the public real-RSX instruction words of RPCS3 issue #19778.
 
 `rsx_dispatch.c`, `rsx_dispatch.h` and `rsx_tiling.h` are vendored from ps3recomp at `e85647a` (MIT) in
 [third_party/ps3recomp/](../third_party/ps3recomp/) with its [LICENSE](../third_party/ps3recomp/LICENSE);

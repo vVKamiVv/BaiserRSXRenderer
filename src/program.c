@@ -7,7 +7,7 @@
 #include <string.h>
 
 /* The one place each default lives, beside the sources it follows and the readings it sets aside. Each field is
- * coded in one decoder function and pinned by tests/program_*.c. */
+ * coded in the decoder of its stage and pinned by tests/program_*.c. */
 const brr_policy brr_policy_default = {
     .fp_data_slot = BRR_SLOT_TYPE2_ALU,  /* RPCS3 ProgramStateCache.cpp (NOP case "verified on real hardware"), cgcomp
                                             compilerfp.cpp; alternatives NOFENCE, READ, TYPE2_ANY */
@@ -26,7 +26,7 @@ const brr_policy brr_policy_default = {
                                             alternative */
     .vp_test_scalar = 1,                 /* RPCS3 decompiler, ps3recomp; RPCS3 interpreter does not */
     .vp_fl_drops = 0,                    /* RPCS3 interpreter, ps3recomp; RPCS3 decompiler drops */
-    .vp_branch_test = 1,                 /* RPCS3 GetCond, ps3recomp's game branches with test 0 */
+    .vp_branch_test = 1,                 /* RPCS3 GetCond; ps3recomp saw only branches with test 0 and a real cond */
     .vp_any_lane = 1,                    /* NV_vertex_program2, RPCS3; ps3recomp the first lane */
     .vp_target_bit9 = 1,                 /* RPCS3 RSXVertexProgram.h, 544 slots need 10 bits; Mesa, cgcomp 9 */
     .vp_target_rel = 0,                  /* Mesa nv30_vertprog.c and cgcomp patch absolute slots, RPCS3 */
