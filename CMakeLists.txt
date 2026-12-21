@@ -46,7 +46,7 @@ endif()
 # The renderer. It needs nothing from ps3recomp at link time: everything arrives through the hook table and the
 # guest-memory callback, so the replay host and the tests build without ps3recomp.
 add_library(baiser_rsx STATIC src/brr.c src/capture.c src/surface.c src/program.c src/program_text.c src/vp_decode.c
-                              src/fp_decode.c)
+                              src/fp_decode.c src/hlsl.c src/dxc.c)
 target_include_directories(baiser_rsx PUBLIC include)
 target_link_libraries(baiser_rsx PUBLIC SDL3::SDL3-static PRIVATE brr_rsx_dispatch)
 brr_warnings(baiser_rsx)
@@ -111,6 +111,30 @@ if(BRR_BUILD_TESTS)
     target_include_directories(brr_program_test PRIVATE src)
     brr_warnings(brr_program_test)
     add_test(NAME programs COMMAND brr_program_test)
+
+    # The HLSL emitter: programs compiled by DXC, drawn on the GPU and read back. shortcut: Windows only, because
+    # Microsoft's archive for Linux is not pinned yet; add it when a Linux build is checked.
+    if(WIN32)
+        if(POLICY CMP0135)
+            cmake_policy(SET CMP0135 NEW) # extracted files get the time of extraction
+        endif()
+        FetchContent_Declare(dxc
+            URL https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip
+            URL_HASH SHA256=c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113)
+        FetchContent_MakeAvailable(dxc)
+        if(CMAKE_C_COMPILER_ARCHITECTURE_ID MATCHES "ARM64")
+            set(_dxc_arch arm64)
+        else()
+            set(_dxc_arch x64)
+        endif()
+        add_executable(brr_hlsl_test tests/hlsl.c)
+        target_link_libraries(brr_hlsl_test PRIVATE baiser_rsx)
+        target_include_directories(brr_hlsl_test PRIVATE src)
+        brr_warnings(brr_hlsl_test)
+        add_custom_command(TARGET brr_hlsl_test POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                           "${dxc_SOURCE_DIR}/bin/${_dxc_arch}/dxcompiler.dll" "$<TARGET_FILE_DIR:brr_hlsl_test>")
+        add_test(NAME hlsl COMMAND brr_hlsl_test)
+    endif()
 
     # A record whose size wraps in 32 bits must be refused, not read past the end of the file.
     add_test(NAME capture_bad_record COMMAND brr_replay "${_scene_dir}/bad_record.brrc")
