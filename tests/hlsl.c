@@ -1365,6 +1365,10 @@ static void test_refusals(void)
     memset(&c, 0, sizeof c);
     op(&c, 0x35, DR(0), R(1), R(1), R(1));
     CHECK(emit_code(&c) == BRR_HLSL_REFUSED, "an unknown opcode is refused");
+    memset(&c, 0, sizeof c);
+    flow(&c, 0x40, TR);
+    mov(&c, DR(0), R(1));
+    CHECK(emit_code(&c) == BRR_HLSL_REFUSED, "BRK outside a loop is refused");
     for (uint32_t n = BRR_HLSL_MAX_INS; n < BRR_HLSL_MAX_INS + 2; n++) {
         memset(&c, 0, sizeof c);
         while (c.n < n)

@@ -15,7 +15,7 @@ typedef struct brr_hlsl_policy {
     uint8_t fp16_trunc;    /* 1: fp16 drops the extra mantissa bits, 65536 and up is Inf; 0: only clamps to +-65504 */
     uint8_t fp_fx_steps;   /* 1: fx12 and fx9 round to 1/1024 and 1/256; 0: only clamp */
     uint8_t fp_sat_first;  /* 1: a source's saturate modifier applies before its abs; 0: after it */
-    uint8_t fp_cc_clamped; /* 1: CC takes the result after saturate and precision; 0: before them */
+    uint8_t fp_cc_clamped; /* 1: CC takes the result after scale, saturate and precision; 0: before them */
     uint8_t fp_loop_init;  /* 1: aL = init + iteration * increment; 0: aL = iteration */
     uint8_t fp_nrm_z;      /* 1: NRM's w is its z; 0: 1.0 */
     uint8_t vp_mul_zero;   /* 1: vertex 0 * x = 0, Inf and NaN included; 0: IEEE */
