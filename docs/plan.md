@@ -3,7 +3,8 @@
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
 order. Step 1 (the skeleton), the first five parts of step 2 (colour targets, depth and stencil targets, swizzled
 render targets, NV0039 memory-to-memory copies and FIFO subchannel bindings, then tiled main memory) and the first
-part of step 3 (the shader program decoders) are done; see [building.md](building.md) for how to build and test them.
+two parts of step 3 (the shader program decoders, then the HLSL emitter and the DXC loader) are done; see
+[building.md](building.md) for how to build and test them.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
 References under `port/` are to [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) at `1b95f51`.
@@ -159,12 +160,17 @@ devices, and the occlusion count was exact on both:
   - Reason: ps3recomp's translators decode and print HLSL in one pass, and later features are patched into the
     generated text.
   - Some hardware rules are unsettled: the sources disagree on them or say nothing, and no PS3 test has decided
-    them. Each such rule is one field of `brr_policy`, with its default and evidence in one place,
-    `brr_policy_default` (`src/program.c`). Only the decoders apply these rules, so nothing that reads the
-    intermediate form looks at raw bits. Each decoded program carries an ambiguity bit per field, set when the
-    field's other setting would decode that program differently (see "Hardware facts").
+    them. Each such rule is one **policy field**, with its default and evidence in one place. The fields are in two
+    structs, and "Hardware facts" lists every field of both:
+    - `brr_policy` holds the rules that decoding a program depends on, such as which bits name a register. Only the
+      decoders apply them, so nothing that reads the intermediate form looks at raw bits. The defaults are in
+      `brr_policy_default` (`src/program.c`). Each decoded program carries an ambiguity bit per field, set when the
+      field's other setting would decode that program differently.
+    - `brr_hlsl_policy` holds the rules about values, which decoding does not depend on, such as how a result is
+      rounded to a 16-bit float. Only the emitter applies them, when it writes the HLSL. The defaults are in
+      `brr_hlsl_policy_default` (`src/hlsl.c`). These fields have no ambiguity bits.
 - **RSX rules the translators follow:**
-  - Each H register is half of an R register.
+  - Each H register is half of an R register (the default of `fp_alias`; see "Hardware facts").
   - Each instruction can have its own precision (fp32, fp16, fx12, fx9).
   - A bit in the SHADER_CONTROL register (0x40) selects whether the colour outputs come from R registers (R0, R2,
     R3, R4) or H registers (H0, H4, H6, H8). Depth comes from R1.z.
@@ -177,28 +183,75 @@ devices, and the occlusion count was exact on both:
   - Condition codes start as EQ. An instruction updates them only in the components it writes. A branch is taken
     when any of the four swizzled components passes; ps3recomp tests only the first of them. These rules come from
     the NV_vertex_program2 spec.
-- **Output form.** The emitter writes HLSL 2021. The HLSL already carries SDL3's register spaces and Vulkan's
-  binding attributes (`[[vk::binding]]` and similar), so no remapping step follows.
-  - DXC compiles the HLSL to DXIL for Direct3D 12 and to SPIR-V for Vulkan. The renderer loads DXC as a library
-    instead of starting `dxc.exe` for each shader.
+- **Output form.** The emitter (`brr_hlsl_emit`, `src/hlsl.c`) writes a program as text in HLSL 2021, Direct3D's shader
+  language. DXC, Microsoft's DirectX Shader Compiler, compiles the text to DXIL, the form Direct3D 12 takes, or to
+  SPIR-V, the form Vulkan takes. "From a program to a host shader" in [building.md](building.md) says how to call both.
+  - **One text serves both.** Direct3D 12 finds a shader's textures and buffers by register and space, and Vulkan by
+    set and binding. SDL3 fixes the numbers for both. The emitter writes both sets of numbers on every texture,
+    sampler and buffer (Vulkan's as `[[vk::binding]]` attributes), so no remapping step follows. For SPIR-V, DXC's
+    option `-fvk-use-dx-position-w` gives the pixel position the same w as in DXIL.
+  - **The key** (`brr_hlsl_key`) is the RSX draw state that the text depends on. The program alone is not enough. For
+    example, HLSL declares a cube map and a 2D texture as different types, and the program does not say which one a
+    texture unit holds. The key holds:
+    - from `SHADER_CONTROL`, whether the program writes depth and whether its colour outputs are 32-bit;
+    - the number of colour targets, and whether back faces read the back colours (two-sided colours);
+    - each texture unit's dimension (1D, 2D, 3D or cube), and which units hold a depth texture that compares (a sample
+      gives the result of comparing a reference value with the stored depth);
+    - which texture coordinates are 2D (`TEX_COORD_CONTROL` bit 0), and the fog mode.
+
+    A vertex program uses only the texture dimensions.
+  - The emitter also returns what SDL3 needs to create the shader: the texture unit of each sampler slot, and the
+    number of samplers and uniform buffers. Nothing has to read the compiled shader back.
+  - Both stages declare the same 15 **varyings** (the values a vertex shader passes to a fragment shader), so any
+    vertex shader goes with any fragment shader. An output that a vertex program does not write reads (0, 0, 0, 1). A
+    back colour that it does not write copies the front colour.
+- **Control flow.** A vertex program with jumps becomes a loop around a `switch`, with one case for each jump target
+  and return point, and an eight-entry call stack. A ninth nested call ends the program. Fragment `IF`, `LOOP` and
+  `REP` become HLSL `if` and `for`.
+  - **The step limit.** The shader counts the instructions it runs. Once one vertex or pixel has run 65536 of them
+    (`BRR_HLSL_MAX_STEPS`), its jumps and loops stop. A vertex program ends there; a fragment program leaves its loops
+    and runs on to its end. The number is the limit in NVIDIA's NV_vertex_program2 and NV_fragment_program2 specs. It
+    makes every program end. It does not make a draw fast, because it counts for each vertex or pixel alone.
+  - `KIL`, which discards a pixel, only marks it, and the discard comes after the program has run. SPIR-V's discard
+    ends the pixel at once, but the pixels beside it still need its values to choose their mip levels.
+- **DXC.** `src/dxc.c` loads DXC as a library, `dxcompiler.dll`, instead of starting `dxc.exe` for each shader.
+  "Loading DXC" in [building.md](building.md) says where that file must be.
   - A hand-written stand-in for a typical fragment program compiles to DXIL in a median of 10-17 ms this way.
-    Starting `dxc.exe` for the same shader took 21-24 ms. SPIR-V compile time hasn't been measured.
+    Starting `dxc.exe` for the same shader took 21-24 ms. Its SPIR-V compile time hasn't been measured.
+  - DXC recurses along chains of instructions, and a long program can overflow a default stack of 1 MiB. Each compile
+    therefore runs on a thread with a 64 MiB stack.
+  - SPIR-V is compiled without optimisation (`-Od`), because the driver optimises it anyway. For a program of 1000
+    instructions, this cut DXC's time to a thirtieth. It saves little for a program that samples textures.
+  - A compile has no time limit yet. That must be solved before a game's programs reach DXC (see step 3 in "Order of
+    the work").
   - Metal support comes later: SPIRV-Cross converts the SPIR-V to MSL.
   - Since DXC 1.8.2502, DXC signs DXIL itself, so `dxil.dll` isn't shipped.
   - The Windows SDK's DXC can't produce SPIR-V. The Vulkan path needs DXC's GitHub release build or the Vulkan
     SDK's.
   - SDL_shadercross isn't used at run time. It has no releases yet. By default its HLSL-to-DXIL path runs DXC twice:
     HLSL to SPIR-V, back to HLSL through SPIRV-Cross, then to DXIL.
-- **NaN checks are explicit operations** in the intermediate form. The emitter lowers them to `isnan()` or to
-  integer bit tests. DXC's default fast math deletes self-compares such as `x == x`, so a NaN check must never be
-  written as one. ps3recomp's NaN cleanup of fragment outputs, `(_o == _o) ? _o : 0`, is such a self-compare;
-  compiled by DXC with default flags, it would do nothing.
-- **Constants.** A fragment program carries its constants inside its microcode. The renderer puts them in a buffer
-  and leaves them out of the program's hash, so a constant change never forces a recompile.
+- **Exact arithmetic.** Every value in the emitted text is `precise`, an HLSL keyword. DXC then neither reorders
+  arithmetic nor fuses a multiply and an add into one step. The same instructions therefore give the same position in
+  every shader, and NaN and infinity are kept.
+  - A not-equal is written `!(x == y)`. DXC compiles `x != y` to a compare that fails for NaN in SPIR-V and passes for
+    it in DXIL.
+  - The emitter's own NaN checks are `isnan()` or integer bit tests, never a self-compare such as `x == x`. DXC's
+    default fast math deletes self-compares. `precise` stops DXC doing so, but a GPU driver may still do it.
+    ps3recomp's NaN cleanup of fragment outputs, `(_o == _o) ? _o : 0`, is such a self-compare; compiled by DXC with
+    default flags, it would do nothing.
+- **Constants.** The emitted shader reads its constants from **uniform buffers**: blocks of values that the CPU sets for
+  each draw and the shader only reads. The text holds none of the constants' values, so a constant change never forces
+  a recompile. This matters most for a fragment program, which carries its constants inside its microcode (**inline
+  constants**), where games patch them. The program's hash leaves them out for the same reason.
+  - A buffer holds 256 constants, because SDL3's Vulkan backend lets a shader read only 4 KiB of a uniform buffer.
+  - SDL3 gives each stage four uniform buffers. Buffer 0 holds other values of the draw, which leaves three for
+    constants. The 512 vertex constants fill two. A fragment program can have up to 768 inline constants.
+    "From a program to a host shader" in [building.md](building.md) lists what each buffer holds.
 - **Compiling never blocks drawing.** Programs compile off the command-buffer thread. Until a program is ready, an
   interpreter shader draws with it: one generic shader that runs the program's intermediate form, in a packed
   encoding, rather than its microcode. The interpreter then needs no decoding rules of its own; they all stay in the
-  decoder. Compiled shaders go into a disk cache.
+  decoder. It must follow the same rules about values (`brr_hlsl_policy`) as the emitter. Otherwise a draw would change
+  when its compiled shader is ready. Compiled shaders go into a disk cache.
 
 ### Window and extras
 
@@ -275,19 +328,33 @@ the render targets' contents at the start of the frame.
        `END` and its inline-constant slot, and refuses a program with no `END` within 8192 slots (`fp_max_slots`);
      - one intermediate form for both stages (`src/program.h`). It keeps every decoded slot's raw words and lists the
        resources each program uses;
-     - `brr_policy`, one field per unsettled hardware rule, and an ambiguity bit per field on every decoded program;
+     - `brr_policy`, one field per unsettled hardware rule that decoding depends on, and an ambiguity bit per field on
+       every decoded program;
      - the program identity: a 64-bit FNV-1a hash of a canonical stream of the program. The stream leaves fragment
        inline constants out and counts a vertex program from its lowest reached slot;
      - a disassembler with two forms: an assembler-like text, and a field-by-field form that keeps every bit;
-     - the `BRR_SHADER_DUMP` debug switch, which prints each new program at its first draw, live or in `brr_replay`.
+     - the `BRR_SHADER_DUMP` debug switch, which prints each new program at its first draw, live or in `brr_replay`;
+     - the HLSL emitter (`src/hlsl.c`), which writes one HLSL text for each program and key. It refuses the programs
+       that it can't translate; "Refused programs" in [building.md](building.md) lists them;
+     - `brr_hlsl_policy`, one field for each of the nine unsettled hardware rules about values;
+     - the DXC loader (`src/dxc.c`), which compiles that text to DXIL or SPIR-V. Only the `hlsl` test calls the emitter
+       and the loader; nothing in the renderer does yet.
    - Left:
-     - the HLSL emitter, DXC, the interpreter shader and the disk cache;
-     - drawing, tracking program changes, filling the constant buffers, and linking vertex outputs to fragment
-       inputs;
-     - refusing the programs the decoders only flag now: vertex programs that jump through the address register
-       (scalar op `0x08`, flagged `INDIRECT`), fragment programs whose blocks do not nest (`UNSTRUCTURED`), and
-       fragment programs that use `CAL`, whose meaning is unknown (`UNKNOWN`). Unstructured fragment programs are
-       refused until a structuring pass exists.
+     - **a bound on DXC's compile time. The renderer must not compile a game's programs without it.** A compile can't be
+       cancelled, and a program that the emitter accepts can take DXC a quarter of an hour ("Known limits of shader
+       programs" in [building.md](building.md) gives the measurements). Two options:
+       - run DXC in a child process with a timeout;
+       - turn DXC's optimiser off for DXIL too. The slowest DXIL program then took 16 s instead of 972 s. This shortens
+         a compile but sets no limit. Before it is chosen, the driver's own compile time and the speed of the resulting
+         shader must be measured. DXC also needs more stack this way, but 64 MiB was enough for a chain of 1632
+         instructions;
+     - the interpreter shader and the disk cache;
+     - drawing: tracking program changes, filling the uniform buffers, and sending the vertex data as the vertex
+       attributes that the emitted shaders take (step 5 changes that);
+     - the draw state that the emitter does not cover: alpha test, sRGB output, point sprites, flat shading, user clip
+       planes, the mask of vertex outputs in use (`VP_RESULT_EN`) and depth clamp;
+     - a structuring pass, which would rewrite a fragment program whose blocks do not nest as nested blocks. The emitter
+       refuses such programs until the pass exists.
 4. **Textures.**
    - Every format, with swizzled and tiled layouts.
    - LOD bias and anisotropic filtering.
@@ -304,12 +371,17 @@ recorded on a real PS3 and posted on GitHub, and RPCS3 changes that fixed games.
 default follows what RPCS3's or Mesa's source does, read for the facts only. Each fact is coded in one place, with a
 test pinned to the current default, so a later hardware result changes one place.
 
-The rows marked `brr_policy` are the shader program rules that are still unsettled. Each row lists its fields in the
-same order in both cells. The default comes first; where the field has one other setting, it follows in brackets.
-All their defaults are set in `brr_policy_default` (`src/program.c`). Each field's effect is coded in the decoder of
-its stage, in the functions the row names. W0-W3 are the four 32-bit words of a fragment program slot, and D0-D3
-those of a vertex program slot, as the decoders hold them (`words` in `src/program.h`). A vertex slot can hold one
-op for the vector unit and one for the scalar unit; a flow op (branch, call or return) takes the scalar unit's place.
+The rows marked `brr_policy` are the unsettled rules that decoding a shader program depends on. Each row lists its
+fields in the same order in both cells. The default comes first; where the field has one other setting, it follows in
+brackets. All their defaults are set in `brr_policy_default` (`src/program.c`). Each field's effect is coded in the
+decoder of its stage, in the functions the row names. W0-W3 are the four 32-bit words of a fragment program slot, and
+D0-D3 those of a vertex program slot, as the decoders hold them (`words` in `src/program.h`). A vertex slot can hold
+one op for the vector unit and one for the scalar unit; a flow op (branch, call or return) takes the scalar unit's
+place.
+
+The rows marked `brr_hlsl_policy` are the unsettled rules about the values that shader programs compute. They are laid
+out the same way. Their defaults are set in `brr_hlsl_policy_default` (`src/hlsl.c`), the emitter applies them, and
+`tests/hlsl.c` draws with each field set both ways.
 
 | Fact | Default | Evidence |
 |---|---|---|
@@ -330,7 +402,10 @@ op for the vector unit and one for the scalar unit; a flow op (branch, call or r
 | Vertex program conditions (`brr_policy`) | `vp_cc_rule` = `RPCS3`: a unit with no temp destination writes its result to the condition register in two cases. Either D0's output field is none (`0x1F`) and D0 bit 14 or bit 29 is set, or the output field names an output that the other unit owns. (`ENVY`: the unit writes it when D0 bit 14 is set and D0 bit 29 names the unit, 1 for vector and 0 for scalar.) `vp_test_scalar` = 1: the condition test that D0 bit 13 turns on also predicates the scalar unit's writes (0: the vector unit's only). `vp_fl_drops` = 0: a condition of `FL` with D0 bit 13 clear does not drop a slot's writes (1: it drops them). `vp_branch_test` = 1: flow ops test the condition even with D0 bit 13 clear (0: they are then unconditional). `vp_any_lane` = 1: flow ops pass when any lane of the condition swizzle passes (0: only the first lane counts). Coded in `vp_cc` and `vp_pred` (`src/vp_decode.c`); pinned by `tests/program_vp.c` and `tests/program_common.c`. | `vp_cc_rule`: RPCS3's `VertexProgramDecompiler.cpp`; envytools' `isa.rst` gives the `ENVY` rule. `vp_test_scalar`: RPCS3's decompiler and ps3recomp; RPCS3's interpreter does not predicate the scalar unit. `vp_fl_drops`: RPCS3's interpreter and ps3recomp; RPCS3's decompiler drops the writes. `vp_branch_test`: RPCS3's `GetCond`, and ps3recomp's translator, whose notes say every branch in the programs it translated has D0 bit 13 clear and a real condition. `vp_any_lane`: NVIDIA's NV_vertex_program2 spec and RPCS3; ps3recomp tests the first lane. RPCS3 read for facts only. No PS3 test recorded. |
 | Vertex program branches (`brr_policy`) | `vp_target_bit9` = 1: on flow ops, D0 bit 23 is bit 9 of the branch target (0: targets have 9 bits). `vp_target_rel` = 0: targets are absolute slots of the 544-slot store (1: they count from `VP_START_FROM_ID`). `vp_end_branch` = 0: a slot with `END` ends the program even when its branch is taken (1: execution goes on at the target). Coded in `vp_target` and `vp_slot` (`src/vp_decode.c`); pinned by `tests/program_vp.c` and `tests/program_common.c`. | `vp_target_bit9`: RPCS3's `RSXVertexProgram.h`, and 544 slots need 10 bits; Mesa and cgcomp use 9. `vp_target_rel`: Mesa's `nv30_vertprog.c` and cgcomp patch in absolute slots, and RPCS3 reads them as absolute. `vp_end_branch`: RPCS3's interpreter; NV_vertex_program2 goes on at the target. RPCS3 read for facts only. No PS3 test recorded. |
 | Vertex program writes (`brr_policy`) | `vp_snapshot` = 0: in a slot where both units have an op, the vector op runs first, and the scalar or flow op sees its writes (1: both read their sources before either writes). `vp_sca_mov_rep` = 1: scalar `MOV` copies the first lane of its source swizzle to all four lanes, as `RCP` does (0: it keeps the swizzle). `vp_vec_dual` = 1: a vector op with both a temp and an output destination writes both (0: the output only). `vp_vec_mask0_all` = 0: a vector write mask of 0 writes nothing (1: it writes xyzw). `vp_txl_lod_w` = 0: vertex `TXL` samples LOD 0 (1: the LOD is source 0's w). `vp_txl_out` = 0: `TXL` with no temp destination writes no output either (1: it writes the output). `vp_arl_d024` = 0: `ARL` writes the address register named by D0 bits 15-20 (1: the one named by D0 bit 24). Coded in `vp_slot`, `vp_alu` and `vp_dests` (`src/vp_decode.c`); pinned by `tests/program_vp.c` and `tests/program_common.c`. | `vp_snapshot`: RPCS3 and ps3recomp run the vector op first; envytools reads both before either writes. `vp_sca_mov_rep`: RPCS3's interpreter and ps3recomp; on a real RSX the scalar unit spreads `RCP`'s first lane (RPCS3 issue #19778). `vp_vec_dual`: RPCS3's decompiler and interpreter; inferred only, because Mesa never encodes such an op. `vp_vec_mask0_all`: inferred from the scalar case a real RSX settled (RPCS3 issue #19778); RPCS3's `GetMask` writes xyzw. `vp_txl_lod_w`: RPCS3's `GLSLCommon.cpp` uses LOD 0; NV_vertex_program3 uses source 0's w. `vp_txl_out`: the only `TXL` run on a real RSX wrote no output (RPCS3 issue #19778); RPCS3 writes it. `vp_arl_d024`: Mesa's `nvfx_vertprog.c` and RPCS3; ps3recomp uses D0 bit 24. RPCS3 read for facts only. |
-| Vertex program facts a real RSX settled | The scalar unit writes its temp and its output together. A scalar write mask of 0 writes nothing. `TXL` with a temp destination writes no output. The scalar temp field is 6 bits, and `0x3F` means no temp. Scalar ops read the first lane of their source swizzle. `EXP` and `LOG` write a different value to each lane. These are fixed rules in `src/vp_decode.c`, not `brr_policy` fields. Pinned by `tests/program_vp.c`, which decodes the seven real-RSX instruction words with the default policy and with each vertex policy field flipped. | A 4479-case vertex instruction test run on a real RSX (RPCS3 issue #19778). Its cases use seven distinct instruction words. |
+| Fragment program precision (`brr_hlsl_policy`) | `fp16_trunc` = 1: fp16 (16-bit float) drops the extra mantissa bits, and a magnitude of 65536 or more becomes infinity (0: fp16 only clamps to `+-65504`). `fp_fx_steps` = 1: the fixed-point formats fx12 and fx9 clamp, then round to steps of 1/1024 and 1/256 (0: they only clamp). `fp_sat_first` = 1: a source is saturated (clamped to 0-1) before its absolute value is taken (0: after). `fp_cc_clamped` = 1: the condition register takes the result after scale, saturate and precision (0: before them). Coded in `put_fragment`, `src_text` and `put_writes` (`src/hlsl.c`); pinned by `tests/hlsl.c`. | `fp16_trunc`: RPCS3's `FragmentProgramDecompiler.cpp` (`clamp16`); ps3recomp clamps to `+-65504`. `fp_fx_steps`: NVIDIA's NV_fragment_program spec, which gives fx12 a sign bit, 1 integer bit and 10 fraction bits, and takes a value out of range to the nearest one in range; RPCS3 and ps3recomp only clamp. No source is recorded for fx9's step. `fp_sat_first`: RPCS3's `FragmentProgramDecompiler.cpp`; ps3recomp takes the absolute value first. `fp_cc_clamped`: RPCS3's decompiler and interpreter test the saturated value; for a write to the condition register alone, the decompiler takes the value before saturate. RPCS3 read for facts only. No PS3 test recorded. |
+| Fragment program registers, loops and `NRM` (`brr_hlsl_policy`) | `fp_alias` = 1: H(2k) and H(2k + 1) are the two halves of R(k), so a write to one changes the other (0: they are separate registers). `fp_loop_init` = 1: the loop index aL begins at the `LOOP`'s start value and grows by its increment each pass (0: aL counts the passes from 0). `fp_nrm_z` = 1: `NRM` (normalise) writes its z to w as well (0: w is 1.0). Coded in `put_alias`, `put_flow` and `put_fragment` (`src/hlsl.c`); pinned by `tests/hlsl.c`. | `fp_alias`: RPCS3's `RegisterDependencyPass.cpp`; its interpreter and ps3recomp keep two sets of registers. `fp_loop_init`: Mesa's `nvfx_shader.h` and cgcomp encode a start and a step; RPCS3 counts from 0 by 1. `fp_nrm_z`: RPCS3's decompiler and interpreter; ps3recomp writes 1.0. RPCS3 read for facts only. No PS3 test recorded. |
+| Vertex program arithmetic (`brr_hlsl_policy`) | `vp_mul_zero` = 1: in `MUL`, `MAD`, `DST` and the dot products, 0 times anything is 0, even times infinity or NaN (0: the IEEE rule, which gives NaN). `vp_arl_trunc` = 0: `ARL`, which loads an address register, rounds down (1: it drops the fraction, so -1.5 becomes -1, not -2). Coded in `put_vertex` and `put_writes` (`src/hlsl.c`); pinned by `tests/hlsl.c`. | `vp_mul_zero`: NVIDIA's NV_vertex_program spec, and a game's user interface depends on it (ps3recomp's `rsx_vp_decompiler.c`); RPCS3 and NV_vertex_program2 follow IEEE. `vp_arl_trunc`: NV_vertex_program, NV_vertex_program2 and ps3recomp round down; RPCS3 drops the fraction. RPCS3 read for facts only. No PS3 test recorded. |
+| Vertex program facts a real RSX settled | The scalar unit writes its temp and its output together. A scalar write mask of 0 writes nothing. `TXL` with a temp destination writes no output. The scalar temp field is 6 bits, and `0x3F` means no temp. Scalar ops read the first lane of their source swizzle. `EXP` and `LOG` write a different value to each lane. These are fixed rules in `src/vp_decode.c`, not `brr_policy` fields. Pinned by `tests/program_vp.c`, which decodes the seven real-RSX instruction words with the default policy and with each vertex field of `brr_policy` flipped, and by `tests/hlsl.c`, which draws with the same seven words and must get the bytes the console drew. | A 4479-case vertex instruction test run on a real RSX (RPCS3 issue #19778). Its cases use seven distinct instruction words. |
 
 ## Open questions
 
@@ -353,8 +428,10 @@ op for the vector unit and one for the scalar unit; a flow op (branch, call or r
     whether the 2047-line and `0x3FFFFF`-byte limits are `libgcm`'s own split limits;
   - how `NV3089` (scaled image copies) applies its clip rectangle, where it samples within a source pixel, how it
     filters and how it converts between formats: `ps3recomp`'s walker and RPCS3 do these differently.
-- Program facts no recorded test covers yet, one per `brr_policy` field (see "Hardware facts"), with the PS3 test that
-  would settle each. Each test draws with the program and reads the result back as a colour:
+- Program facts no recorded test covers yet, each with the PS3 test that would settle it. There is one for each field
+  of `brr_policy` and, in the last nine items, of `brr_hlsl_policy` (see "Hardware facts"). Each test draws with the
+  program and reads the result back as a colour. Where two settings give nearly equal values, the program subtracts
+  one of them and scales the difference up before it writes the colour:
   - `fp_data_slot`: an instruction with a type-2 source field it does not read, a flow op with one, and `FENCT` and
     `FENCB` with one, each followed by a slot that does something visible if it runs as an instruction;
   - `fp_branch_base`: a program that starts with `NOP` slots, then an `IF` whose offsets lead to different colours
@@ -387,7 +464,22 @@ op for the vector unit and one for the scalar unit; a flow op (branch, call or r
     level;
   - `vp_txl_out`: a `TXL` with no temp destination and an output;
   - `vp_arl_d024`: an `ARL` whose D0 bits 15-20 and D0 bit 24 name different address registers, followed by an
-    indexed constant read through each.
+    indexed constant read through each;
+  - `fp_alias`: a write to R2 followed by reads of H4 and H5, and a write to H4 followed by a read of R2;
+  - `fp16_trunc`: an fp16 result of 1 + 3/4096, which becomes 1 if the extra bits are dropped and 1 + 1/1024 if it is
+    rounded to the nearest. Also fp16 results of 65520 and 70000, which show where infinity starts;
+  - `fp_fx_steps`: fx12 and fx9 results of 0.3, which become 307/1024 and 77/256 if they are rounded to steps;
+  - `fp_sat_first`: a source of -2 with both saturate and absolute value. It reads 0 if saturate comes first, and 1 if
+    the absolute value does;
+  - `fp_cc_clamped`: a saturated result of -1 that also sets the condition register, once with a destination register
+    and once without. Each is followed by a write under the condition `LT`, which happens only if the condition
+    register takes the value before saturate;
+  - `fp_loop_init`: a `LOOP` with start 1 and increment 2 that adds up an input indexed by aL, with a different value
+    in each texture coordinate;
+  - `fp_nrm_z`: an `NRM` of (3, 0, 4), whose w is 0.8 if it equals z;
+  - `vp_mul_zero`: a vertex `MUL` of 0 and infinity, then an `SGE` (set if greater or equal) of the product against
+    0, which gives 1 for a product of 0 and 0 for NaN;
+  - `vp_arl_trunc`: an `ARL` of -1.5, followed by an indexed constant read.
 
   A PSL1GHT test program can cover these. RPCS3 can run it to check the program itself. Only a run on a real PS3,
   once one is available, settles the facts.
@@ -404,10 +496,16 @@ The shader program decoders take their field positions and opcodes, as facts, fr
 (`nvfx_shader.h`, `nv40_vertprog.h`), envytools' `xf/isa.rst`, cgcomp, and RPCS3's `RSXFragmentProgram.h` and
 `RSXVertexProgram.h`. No Mesa, envytools, cgcomp or RPCS3 code is copied. In the tests, `tests/programs_cgcomp.h`
 holds instruction words that PSL1GHT's cgcomp (MIT, commit `63bed9b`) assembled from assembly text written for this
-repository, and `tests/program_vp.c` holds the public real-RSX instruction words of RPCS3 issue #19778.
+repository. `tests/program_vp.c` and `tests/hlsl.c` hold the public real-RSX instruction words of RPCS3 issue #19778.
 
 `rsx_dispatch.c`, `rsx_dispatch.h` and `rsx_tiling.h` are vendored from ps3recomp at `e85647a` (MIT) in
 [third_party/ps3recomp/](../third_party/ps3recomp/) with its [LICENSE](../third_party/ps3recomp/LICENSE);
 `rsx_tiling.h` also carries envytools' MIT notice for the tiling model its address formula is derived from. CMake
 fetches [stb](https://github.com/nothings/stb) (`stb_image.h` and `stb_image_write.h`, public domain or MIT) only when
 `BRR_BUILD_TESTS` is `ON`, for PNG reading and writing in `brr_replay` and `brr_scenes`.
+
+On Windows, when `BRR_BUILD_TESTS` is `ON`, CMake also fetches the `v1.10.2611` release of Microsoft's
+[DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler) (DXC) for the `hlsl` test. The release
+holds three licence files: `LICENCE-MIT.txt` (MIT), `LICENSE-LLVM.txt` (the LLVM licence) and `LICENSE-MS.txt`
+(Microsoft's own terms). No file from DXC is in this repository. `src/dxc.c` declares the three DXC interfaces it calls
+by hand, with the identifiers and the order of the methods taken from DXC's `dxcapi.h`.

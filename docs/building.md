@@ -9,13 +9,17 @@ renderer through a callback table (`rsx_raw_hooks`).
 
 - **CMake 3.20 or newer.**
 - **A C11 compiler** (plus a C++ compiler when building with `ps3recomp`).
-- **Git and network access** on the first configure. CMake downloads two dependencies with `FetchContent`:
+- **Git and network access** on the first configure. CMake downloads up to three dependencies with `FetchContent`:
   - **SDL3** (`https://github.com/libsdl-org/SDL.git`), pinned to commit `4efb4a0d95e8187a77f2574d197e6843e483c5bf`
     (`release-3.4.22`), built as a static library.
   - **stb** (`https://github.com/nothings/stb.git`), pinned to commit `21866938dc8288aec83f31bb02e655a0d3847cd7`
     (public domain or MIT), fetched only when `BRR_BUILD_TESTS` is `ON` (the default) for PNG reading and writing.
+  - **DXC**, Microsoft's DirectX Shader Compiler: the archive `dxc_2026_11_26.zip` of release `v1.10.2611`
+    (`https://github.com/microsoft/DirectXShaderCompiler`), pinned by its SHA-256. CMake fetches it only on Windows
+    and only when `BRR_BUILD_TESTS` is `ON`, because only the `hlsl` test uses it. The build copies its
+    `dxcompiler.dll` (the x64 or arm64 one, to match the compiler's target) beside `brr_hlsl_test`.
 
-Building needs no shader compiler: the renderer's own shaders are committed, already compiled, in
+You don't have to install a shader compiler: the renderer's own shaders are committed, already compiled, in
 `src/shaders/shaders.h` (see "Rebuilding the renderer's shaders").
 
 The build is tested on Windows with Visual Studio (MSVC) and with `clang-cl` + Ninja.
@@ -31,8 +35,9 @@ ctest --test-dir build -C Release
 ```
 
 For single-configuration generators such as Ninja, pass `-DCMAKE_BUILD_TYPE=Release` at configure time and omit
-`--config Release` and `-C Release`. Executables (`brr_replay`, `brr_scenes`, `brr_memory_test`, `brr_program_test`)
-are written to `build/Release/` on multi-configuration generators and to `build/` on single-configuration generators.
+`--config Release` and `-C Release`. Executables (`brr_replay`, `brr_scenes`, `brr_memory_test`, `brr_program_test`
+and, on Windows, `brr_hlsl_test`) are written to `build/Release/` on multi-configuration generators and to `build/` on
+single-configuration generators.
 
 To build only the renderer library (`baiser_rsx` and `brr_rsx_dispatch`) without `brr_replay`, `brr_scenes` or the
 tests, pass `-DBRR_BUILD_TESTS=OFF`.
@@ -54,10 +59,13 @@ $env:SDL_GPU_DRIVER = "direct3d12"; ctest --test-dir build -C Release
 $env:SDL_GPU_DRIVER = "vulkan"; ctest --test-dir build -C Release
 ```
 
-The standalone suite has twenty-two tests. In an MSVC Release build, all twenty-two pass on `direct3d12` and on
-`vulkan`. The program tests (`brr_program_test`) also build with no warnings under `clang-cl /W4`, and run with no
-errors under clang's AddressSanitizer and UndefinedBehaviorSanitizer. A `clang-cl` build with `ps3recomp` (below) runs
-twenty-four tests (the twenty-two standalone tests and two `ps3recomp` tests), and all pass.
+On Windows the standalone suite has twenty-three tests. Elsewhere it has twenty-two, because the `hlsl` test is not
+built. In an MSVC Release build, all twenty-three pass on `direct3d12` and on `vulkan`. A `clang-cl` build with
+`ps3recomp` (below) runs twenty-five tests (the twenty-three standalone tests and two `ps3recomp` tests), and all pass.
+The program tests (`brr_program_test`), the HLSL emitter, the DXC loader and `brr_hlsl_test` also build with no
+warnings under `clang-cl /W4`. `brr_program_test` runs with no errors under clang's AddressSanitizer and
+UndefinedBehaviorSanitizer. So does a separate check, not in the repository, that puts random programs through the
+decoders and the HLSL emitter.
 
 ### What the tests check
 
@@ -102,9 +110,10 @@ Key terms used in the tests:
 - An **inline constant** is a slot of four floats that follows a fragment instruction which reads a constant. A
   fragment program carries all its constants this way, inside its own microcode.
 - "Shader programs" (below) defines the terms for the decoded programs: the intermediate form, policy fields,
-  ambiguity bits and program identity.
+  ambiguity bits and program identity. "From a program to a host shader" there defines the terms for the shaders made
+  from them: HLSL, the emitter, DXC, DXIL, SPIR-V and the key.
 
-The standalone test suite runs twenty-two CTest cases (each `scene_*` test writes its rendered PNG to
+On Windows, the standalone test suite runs twenty-three CTest cases (each `scene_*` test writes its rendered PNG to
 `<build>/scenes/<name>.png`, and writes `<build>/scenes/<name>.diff.png` on a pixel mismatch):
 
 - **`make_scenes`**: runs `brr_scenes` into `<build>/scenes`, generating the synthetic `.brrc` captures,
@@ -231,8 +240,8 @@ The standalone test suite runs twenty-two CTest cases (each `scene_*` test write
   - an encoder written separately from the decoders, from envytools' Curie bit numbering (vertex) and RPCS3's struct
     layouts (fragment), used as facts only;
   - the seven vertex instruction words of a real-RSX test (RPCS3 issue #19778), each decoded with the default policy
-    and with each vertex policy field flipped;
-  - each policy field: its default value, and a decode with the field set the other way;
+    and with each vertex field of `brr_policy` flipped;
+  - each `brr_policy` field: its default value, and a decode with the field set the other way;
   - the opcode tables of both stages, row by row;
   - fragment byte order, the slot walk, flow blocks, and no read past the end of the bytes given;
   - the field-by-field text, parsed back into the same words;
@@ -243,6 +252,27 @@ The standalone test suite runs twenty-two CTest cases (each `scene_*` test write
   - random and mutated programs, checked by `check_contract` against the rules listed at the top of `src/program.h`;
   - four programs assembled by PSL1GHT's `cgcomp` (commit `63bed9b`). Their expected text was written by hand from the
     words, and their fragment constant offsets are checked against `cgcomp`'s own offset table.
+- **`hlsl`** (Windows only): runs `brr_hlsl_test` (`tests/hlsl.c`), which tests the whole path from a program to a
+  pixel: the decoders, the HLSL emitter, DXC and SDL3 (see "From a program to a host shader"). It needs a GPU, and
+  `dxcompiler.dll` beside it, where the build puts it. It needs no capture. `SDL_GPU_DRIVER` picks the driver, and with
+  it DXIL or SPIR-V. The test draws with programs encoded by hand and compares one pixel of each colour target with
+  values worked out by hand. These draws check:
+  - the arithmetic and compare instructions of both stages, and the fragment texture, pack and unpack instructions;
+  - result scale, saturate and precision, source modifiers, half registers as the halves of full ones, conditions and
+    `KIL`;
+  - fragment inputs, fog modes, depth textures that compare, up to four colour outputs, and depth output;
+  - `IF`, `LOOP` and `REP`, and vertex jumps, calls and address registers;
+  - the seven vertex instruction words of RPCS3 issue #19778, which must give the bytes that a real RSX gave;
+  - each of the nine `brr_hlsl_policy` fields, set both ways;
+  - the limits: 768 inline constants, 65536 instructions run by one vertex or pixel, and eight nested calls.
+
+  The other checks draw nothing:
+  - the emitter must refuse an input that does not exist, an op of unknown meaning, a `BRK` (break) outside a loop, a
+    jump through the address register, 1633 instructions, and 769 inline constants;
+  - the four `cgcomp` programs above and 120 short random programs (60 of each stage) must compile to both DXIL and
+    SPIR-V. Every add and multiply in the SPIR-V must carry the mark that forbids a driver to fuse it with another;
+  - a chain of 1632 instructions, each using the result of the one before, must compile to both forms without
+    overflowing the stack. This check runs only on a driver that takes DXIL.
 - **`ucode_dump`**, **`ucode_far`**, **`ucode_noend`**, **`ucode_start`** and **`ucode_target`**: run `brr_replay`
   with `BRR_SHADER_DUMP=1` (see "Shader programs") on captures written by `tests/scenes.c`, and check its `stderr`:
   - `ucode_dump`: a draw with a vertex program at slot 10 (a real-RSX `RCP` word, then `END`) and a fragment program
@@ -451,11 +481,12 @@ starts.
   from the last look. The result is the same, but each check costs a read of the whole target, and a capture records
   all of that memory at each check (see "Recording and inspecting capture files").
 
-## Current status (step 1, the first five parts of step 2 and the first part of step 3)
+## Current status (step 1, the first five parts of step 2 and the first two parts of step 3)
 
 Step 1 ("Skeleton" in [docs/plan.md](plan.md)), the first five parts of step 2 ("Render targets and memory": colour
 targets, depth and stencil targets, swizzled render targets, `NV0039` copies and subchannel bindings, then tiled main
-memory) and the first part of step 3 ("Shaders": the program decoders) implement the following.
+memory) and the first two parts of step 3 ("Shaders": the program decoders, then the HLSL emitter and the DXC loader)
+implement the following.
 
 - FIFO subchannel tracking via `SET_OBJECT` (method 0) across all eight subchannels, starting from the default
   bindings of `libgcm` (the PS3's low-level RSX graphics library; see "Subchannel bindings and NV0039 copies").
@@ -476,6 +507,9 @@ memory) and the first part of step 3 ("Shaders": the program decoders) implement
 - Flips and present for up to 8 display buffers, each up to `4096x4096` (see "Display buffers").
 - Decoders for the game's vertex and fragment programs, with a disassembler. They run only for the `BRR_SHADER_DUMP`
   debug dump and in the tests; no draw uses them yet (see "Shader programs").
+- An emitter that writes a decoded program as HLSL (Direct3D's shader language), and a loader for DXC, which compiles
+  the HLSL for Direct3D 12 or Vulkan. Only the `hlsl` test uses them; nothing in the renderer calls them yet (see "From
+  a program to a host shader").
 
 ### Render targets and guest memory
 
@@ -819,10 +853,10 @@ The RSX runs two kinds of shader program, both written in its own microcode of 1
   placed right after the instruction that reads it.
 
 The renderer decodes both kinds into one **intermediate form** (`src/program.h`): a list of instructions in which
-every encoding detail is already worked out, so that code reading it never looks at raw bits. The later parts of step
-3 are to read this form: the HLSL emitter, the interpreter shader (one generic shader that runs any program until its
-compiled shader is ready) and the disk cache. Nothing draws with the form yet. Today the decoders run only for the
-`BRR_SHADER_DUMP` debug dump (below) and in the tests.
+every encoding detail is already worked out, so that code reading it never looks at raw bits. The HLSL emitter reads
+this form (see "From a program to a host shader"). Later parts of step 3 are to read it too: the interpreter shader
+(one generic shader that runs any program until its compiled shader is ready) and the disk cache. The renderer draws
+nothing with the form yet. Today the decoders run only for the `BRR_SHADER_DUMP` debug dump (below) and in the tests.
 
 - **Vertex programs.** `brr_vp_decode` starts at the slot in `VP_START_FROM_ID`. It decodes only the slots the
   program can reach: it follows jumps and calls and stops at `END`. A program that reaches slot 543 without `END`
@@ -841,11 +875,15 @@ compiled shader is ready) and the disk cache. Nothing draws with the form yet. T
   or call keeps its target instruction. Each program also keeps the raw words of every decoded slot, and lists the
   inputs, outputs, registers, texture units and constants it uses.
 - **Policy fields.** Some hardware rules are unsettled: the sources disagree on them or say nothing, and no PS3 test
-  has decided them. Each such rule is one field of `brr_policy`, and each field's default and evidence live in one
-  place, `brr_policy_default` (`src/program.c`). A later hardware result then changes one default, and nothing
-  outside the decoders depends on the choice. "Hardware facts" in [docs/plan.md](plan.md) lists every field.
-- **Ambiguity bits.** Each decoded program carries one **ambiguity bit** per policy field. The bit is set when the
-  field's other setting would decode this program differently, so the program depends on an unsettled rule. A
+  has decided them. Each such rule is one **policy field**. Its default and evidence live in one place, so a later
+  hardware result changes one default. The fields are in two structs, and "Hardware facts" in [docs/plan.md](plan.md)
+  lists every field of both:
+  - `brr_policy` holds the rules that decoding depends on, such as which bits name a register. The decoders apply
+    them, and nothing outside the decoders depends on the choice. Defaults: `brr_policy_default` (`src/program.c`);
+  - `brr_hlsl_policy` holds nine rules about values, which decoding does not depend on, such as how a result is
+    rounded. The HLSL emitter applies them. Defaults: `brr_hlsl_policy_default` (`src/hlsl.c`).
+- **Ambiguity bits.** Each decoded program carries one **ambiguity bit** per `brr_policy` field. The bit is set when
+  the field's other setting would decode this program differently, so the program depends on an unsettled rule. A
   fragment program also records which of the other instruction-boundary rules (`fp_data_slot`'s alternatives) would
   split its bytes into slots differently.
 - **Identity.** Each program gets an **id**: a 64-bit FNV-1a hash of a **canonical stream** (canon), a copy of the
@@ -864,6 +902,65 @@ compiled shader is ready) and the disk cache. Nothing draws with the form yet. T
   the store once on entry. The fragment decoder walks the bytes to find the program's slots, then copies them once;
   the rest of the decode reads only that copy and the slot map from the walk. A game that writes its program during
   a decode therefore cannot make either decoder read or write out of bounds.
+
+#### From a program to a host shader
+
+The host GPU can't run RSX microcode. Two pieces of code turn a decoded program into a shader that it can run. Only the
+`hlsl` test calls them so far; nothing in the renderer does.
+
+1. The **emitter**, `brr_hlsl_emit` (`src/hlsl.c`), writes the program as text in **HLSL**, Direct3D's shader language.
+2. The **DXC loader** (`src/dxc.c`) passes the text to **DXC**, Microsoft's DirectX Shader Compiler. DXC compiles it to
+   **DXIL**, the form Direct3D 12 takes, or **SPIR-V**, the form Vulkan takes. The same text serves both.
+
+"Shaders" in [docs/plan.md](plan.md) explains the design: why one text serves both, what the text does with jumps and
+loops, and why the constants lie where they do.
+
+To emit a shader:
+
+- **The key.** Some of the RSX's draw state changes the shader itself, such as the number of colour targets, each
+  texture unit's dimension or the fog mode. The caller passes that state in a `brr_hlsl_key` (`src/hlsl.h` describes
+  each field). A program drawn with two different keys needs two shaders.
+- **The policy.** The caller also passes a `brr_hlsl_policy`, normally `brr_hlsl_policy_default` (see "Policy fields"
+  above).
+- **What the emitter returns.** `brr_hlsl` holds the text (entry point `main`), the RSX texture unit of each sampler
+  slot, and the number of samplers and uniform buffers. The two numbers go into SDL3's `SDL_GPUShaderCreateInfo`.
+  `brr_hlsl_free` frees the text.
+- **Refused programs.** The decoders accept some programs that the emitter can't translate. For these it returns an
+  error code and no text:
+  - `BRR_HLSL_REFUSED`: the decoder flagged the program (`BRR_PF_*` in `src/program.h`) as one of:
+    - `INDIRECT`: a vertex program that jumps through the address register (scalar op `0x08`). The decoder can't
+      follow such a jump, so it may have missed slots;
+    - `UNKNOWN`: the program has an instruction of unknown meaning. Fragment `CAL` is one;
+    - `INVALID`: the program uses an operand or register that does not exist, such as fragment input 15;
+    - `UNSTRUCTURED`: a fragment program whose blocks overlap, nest deeper than 64, or break outside a loop. The
+      emitter refuses these until there is a structuring pass, which would rewrite them as nested blocks;
+  - `BRR_HLSL_TOO_LONG`: the program has more than 1632 instructions (`BRR_HLSL_MAX_INS`, the most that a vertex
+    program can decode to: three for each of the 544 slots), or is a fragment program with more than 768 inline
+    constants.
+
+  It returns `BRR_HLSL_NO_MEMORY` when memory runs out.
+
+To draw with an emitted shader:
+
+- **Inputs.** Vertex input `v[n]` arrives as the vertex attribute at location `n`.
+- **Uniform buffers.** A **uniform buffer** is a block of values that the CPU sets for each draw and the shader only
+  reads. The caller fills them:
+
+  | Uniform buffer | Vertex shader | Fragment shader |
+  |---|---|---|
+  | 0 | `brr_vs_state`: the scale and offset to the host's clip space, and `TRANSFORM_BRANCH_BITS` | `brr_fs_state`: the transform of the pixel position (`WPOS`), and the fog parameters |
+  | 1 and up, 256 constants to a buffer | Constants 0-511 in buffers 1 and 2, if the program reads any constant | The inline constants in program order, up to 768 in buffers 1 to 3 |
+
+To compile the text with DXC:
+
+- **Loading DXC.** `brr_dxc_open` loads `dxcompiler.dll` from the folder of the running program and nowhere else, so a
+  DLL planted in the working directory or on `PATH` is never run. The build puts the DLL beside `brr_hlsl_test` (see
+  "Prerequisites"). Any other program that calls `brr_dxc_open` must bring its own copy, from DXC's GitHub release. If
+  the DLL can't be loaded, `brr_dxc_open` returns `NULL` and `SDL_GetError` says why. Each thread needs a compiler of
+  its own.
+- **Compiling.** `brr_dxc_compile` returns the DXIL or SPIR-V bytes (shader model 6.0), which the caller frees with
+  `SDL_free`. On failure it returns `NULL`, with DXC's messages in `SDL_GetError`. The call waits until DXC has
+  finished, and nothing limits how long that takes (see "Known limits of shader programs").
 
 #### The shader dump (`BRR_SHADER_DUMP`)
 
@@ -948,12 +1045,18 @@ What else to know about the dump:
 
 Known limits of shader programs:
 
-- A vertex program that jumps through the address register (scalar op `0x08`) is flagged `INDIRECT`, because the
-  decoder cannot follow such a jump, so its walk may miss slots. A fragment program whose blocks do not nest is
-  flagged `UNSTRUCTURED`. Both still decode now; the later parts of step 3 are to refuse them, unstructured fragment
-  programs until a structuring pass exists.
-- What fragment `CAL` does is unknown. A program that uses it is flagged `UNKNOWN` (an op of unknown meaning), and
-  the later parts of step 3 are to refuse it too.
+- **A compile has no time limit.** `brr_dxc_compile` can't be cancelled, and DXC takes very long on some programs. The
+  emitter's limit of 1632 instructions bounds the text, not DXC's time. The slowest programs measured had 1632
+  instructions and were built to be slow. One took 972 s and 815 MiB of memory as DXIL; one took 895 s and 705 MiB as
+  SPIR-V. This must be solved before a game's programs reach DXC. Step 3 in "Order of the work" in
+  [docs/plan.md](plan.md) lists the options.
+- **The step limit bounds a program, not a draw.** Every emitted program ends, because its jumps and loops stop once
+  one vertex or pixel has run 65536 instructions (see "Control flow" in [docs/plan.md](plan.md)). A large draw whose
+  vertices or pixels reach that limit can still take seconds.
+- The HLSL emitter refuses some programs that the decoders accept and the dump prints (see "Refused programs" in "From
+  a program to a host shader").
+- DXC is fetched and tested on Windows only. Elsewhere, `brr_dxc_open` looks for `libdxcompiler.so` beside the program,
+  but the build does not provide that file, and the loader has not been tested with it.
 - The dump skips a fragment program when its read window runs past the end of mapped guest memory, even if the
   program itself ends before that point.
 
@@ -968,8 +1071,9 @@ Known limits of shader programs:
 - Depth targets on a GPU backend that accepts neither DXIL nor SPIR-V shaders, such as Metal (see "Depth formats").
 - Clears of only some colour channels.
 - Draws, textures and occlusion queries.
-- Shaders, beyond decoding (see "Shader programs"): the HLSL emitter, DXC, the interpreter shader, the disk cache,
-  tracking program changes, filling the constant buffers, and linking vertex outputs to fragment inputs.
+- Shaders in draws. The HLSL emitter and the DXC loader exist (see "From a program to a host shader"), but nothing in
+  the renderer calls them. Step 3 in "Order of the work" in [docs/plan.md](plan.md) lists what is left, and the draw
+  state, such as alpha test, that the emitter does not cover yet.
 - The 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) on the GPU. In `ps3recomp` they stay walker CPU copies, which
   reach the renderer through the `guest_read` and `guest_wrote` hooks.
 - `NV0039` copies on the GPU (currently made by the renderer on the CPU; see "Subchannel bindings and NV0039 copies").
