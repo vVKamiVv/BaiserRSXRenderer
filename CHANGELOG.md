@@ -212,3 +212,34 @@
     `stderr` at its first draw, live or in `brr_replay` (see "Shader programs" in [docs/building.md](docs/building.md));
   - tests: the `programs` test (`brr_program_test`, no GPU) and five replay tests of the dump (`ucode_dump`,
     `ucode_far`, `ucode_noend`, `ucode_start`, `ucode_target`).
+- Shader programs: HLSL emitter and DXC loader (second part of step 3 of the plan). Both are internal (`src/`), the
+  public header `include/brr/brr.h` is unchanged, and nothing in the renderer calls them yet, so no draw uses them (to
+  call them, see "From a program to a host shader" in [docs/building.md](docs/building.md)):
+  - the emitter, `brr_hlsl_emit` (`src/hlsl.c`), writes a decoded program as HLSL 2021 text (HLSL is Direct3D's shader
+    language). The text holds the resource numbers that SDL3 sets for both graphics APIs, so one text compiles to
+    DXIL, the form Direct3D 12 takes, and to SPIR-V, the form Vulkan takes;
+  - the text also depends on a key, `brr_hlsl_key`: the draw state that changes the shader, such as the number of
+    colour targets, each texture unit's dimension and the fog mode;
+  - constants stay in uniform buffers (blocks of values that the CPU sets for each draw), 256 to a buffer. A constant
+    that the game patches therefore needs no new shader;
+  - any emitted vertex shader goes with any emitted fragment shader, and the same instructions give the same position in
+    every shader;
+  - every emitted program ends: its jumps and loops stop once one vertex or pixel has run 65536 instructions
+    (`BRR_HLSL_MAX_STEPS`);
+  - `brr_hlsl_policy`: nine fields for the unsettled hardware rules about values, such as how a 16-bit float is
+    rounded. They are separate from `brr_policy`, which holds the unsettled rules that decoding depends on. Each
+    default and its evidence are in `brr_hlsl_policy_default` (`src/hlsl.c`; see "Hardware facts" in
+    [docs/plan.md](docs/plan.md));
+  - the emitter refuses programs flagged `INDIRECT`, `UNKNOWN`, `INVALID` or `UNSTRUCTURED`, programs of more than
+    1632 instructions (`BRR_HLSL_MAX_INS`), and fragment programs with more than 768 inline constants;
+  - the DXC loader (`src/dxc.c`) compiles the text to DXIL or SPIR-V with DXC, Microsoft's DirectX Shader Compiler. It
+    loads `dxcompiler.dll` from the program's own folder and nowhere else;
+  - known limit: a compile can't be cancelled and has no time limit, and programs built to be slow took DXC about a
+    quarter of an hour. This must be solved before the renderer compiles a game's programs (see "Known limits of
+    shader programs" in [docs/building.md](docs/building.md));
+  - on Windows, when the tests are built, CMake downloads DXC `v1.10.2611` (pinned by URL and SHA-256) and copies
+    `dxcompiler.dll` beside the test;
+  - tests: the `hlsl` test (`brr_hlsl_test`, Windows only, needs a GPU) draws programs through the emitter, DXC and
+    SDL3 and compares pixels with values worked out by hand, or measured on a real RSX (RPCS3 issue #19778). It also
+    checks each `brr_hlsl_policy` field set both ways, the limits and the refusals, and compiles random programs to
+    DXIL and SPIR-V.

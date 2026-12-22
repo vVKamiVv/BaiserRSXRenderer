@@ -6,11 +6,12 @@ RSX) to draw, on Direct3D 12, Vulkan or Metal through SDL3's GPU API. It is the 
 [BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer), which does the same for PSP recomps.
 
 > **Early stage: it cannot draw a game yet.** Step 1 of [docs/plan.md](docs/plan.md), the first five parts of
-> step 2 and the first part of step 3 are done. The renderer fills render targets with one colour, depth or stencil
-> value (a clear), keeps them in step with the PS3's memory (tiled memory too), makes the RSX's plain memory-to-memory
-> copies, and shows finished frames on screen. It can also read the game's shaders, but it does not draw with them
-> yet. Drawing shapes, textures, and turning the game's shaders into shaders the host GPU can run come later in the
-> plan. The plan also lists the gaps in ps3recomp's renderers that this renderer is meant to close.
+> step 2 and the first two parts of step 3 are done. The renderer fills render targets with one colour, depth or
+> stencil value (a clear), keeps them in step with the PS3's memory (tiled memory too), makes the RSX's plain
+> memory-to-memory copies, and shows finished frames on screen. It also has code that translates a game's shaders
+> (small programs that run on the graphics chip) for the computer's GPU. So far only a test runs that translation.
+> Drawing shapes and textures comes later in the plan. The plan also lists the gaps in ps3recomp's renderers that
+> this renderer is meant to close.
 
 **No game data is in this repository.** The renderer only draws the commands a recompiled game sends it at run time.
 Its tests use no game files.
@@ -26,7 +27,7 @@ The renderer receives every RSX method (one FIFO command: a method number and it
 It is meant to handle the rest:
 - render targets, and keeping them in step with the PS3's memory;
 - textures;
-- the game's own vertex and fragment programs, translated into shaders for the host GPU;
+- the game's own vertex and fragment programs, translated into shaders for the computer's GPU;
 - occlusion queries;
 - presenting the frame.
 
@@ -79,8 +80,17 @@ Still missing from step 2:
 
 Step 3 has begun: the game's shaders. A PS3 game brings its own shaders, small programs in the RSX's own machine
 code. The RSX runs two kinds: vertex programs, which place each corner of a shape on screen, and fragment programs,
-which work out each pixel's colour. The renderer can now read both kinds and turn them into one common form. Later
-parts of step 3 are to turn that form into shaders for the host GPU. No draw uses the programs yet. So far:
+which work out each pixel's colour. The computer's GPU can't run either kind, so they have to be translated. The code
+for this now exists, in three stages:
+1. It reads a program of either kind and turns it into one common form.
+2. It writes that form as text in HLSL, Direct3D's shader language. It refuses the programs that it can't translate.
+3. It passes the text to DXC, Microsoft's shader compiler. DXC turns it into the form that Direct3D 12 or Vulkan takes.
+
+Only a test uses stages 2 and 3. Nothing in the renderer calls them yet, so no draw uses a translated shader.
+[docs/building.md](docs/building.md#from-a-program-to-a-host-shader) explains both stages and lists the programs that
+are refused.
+
+More about how the renderer handles the game's programs:
 - for some hardware rules, the sources disagree or say nothing, and no test on a real PS3 has settled them. The
   renderer keeps each such rule as one setting with a chosen default. It marks each program that a different choice
   would read differently;
@@ -90,8 +100,14 @@ parts of step 3 are to turn that form into shaders for the host GPU. No draw use
   `brr_replay` starts. The renderer then prints each new program the first time a draw uses it. This is a tool for
   developers. [docs/building.md](docs/building.md#shader-programs) explains the output.
 
-Still to come in step 3: turning the programs into shaders for the host GPU, a stand-in shader that draws while
-they are being made, a disk cache for the made shaders, and the draws themselves. The rest comes in later steps.
+Still to come in step 3 ([docs/plan.md](docs/plan.md#order-of-the-work) has the full list):
+- a limit on how long DXC can take. A program built to be slow can keep it busy for about a quarter of an hour. This
+  must be solved before the renderer gives DXC a game's shaders;
+- a stand-in shader, which draws until DXC has finished the real one;
+- a disk cache, which stores the finished shaders;
+- the draws themselves.
+
+The rest comes in later steps.
 
 This repository holds two patches for ps3recomp, in [patches/](patches/README.md):
 - the first adds a hook table (`rsx_raw_hooks`) that passes the renderer those methods and each tile the game binds
@@ -107,9 +123,10 @@ PS3 toolkit builds on ps3recomp.
 
 ## Building
 
-You need CMake 3.20 or newer, a C compiler, Git and an internet connection. On the first build, CMake downloads SDL3,
-and stb for the tests. You don't need a shader compiler: the renderer's shaders are in the repository, already
-compiled. From the repository folder, run:
+You need CMake 3.20 or newer, a C compiler, Git and an internet connection. On the first build, CMake downloads SDL3.
+For the tests, it also downloads stb and, on Windows, DXC. It always takes the same DXC release, and stops if the file
+is not the expected one. You don't have to install a shader compiler: the renderer's own shaders are in the
+repository, already compiled, and only a test uses DXC. From the repository folder, run:
 
 ```sh
 cmake -S . -B build
@@ -117,9 +134,9 @@ cmake --build build --config Release
 ctest --test-dir build -C Release
 ```
 
-The last command runs the tests. The build is tested on Windows only. With Visual Studio, all 22 tests pass on
-Direct3D 12 and on Vulkan. With `clang-cl` and Ninja and a patched ps3recomp, all 24 tests pass (the 22, plus two that
-run through ps3recomp). Metal, Linux and macOS are not tested yet.
+The last command runs the tests. The build is tested on Windows only. With Visual Studio, all 23 tests pass on
+Direct3D 12 and on Vulkan. With `clang-cl`, Ninja and a patched ps3recomp, all 25 tests pass (the 23, plus two that
+check the patched ps3recomp). Metal, Linux and macOS are not tested yet.
 
 [docs/building.md](docs/building.md) covers the rest: how to pick Direct3D 12 or Vulkan, how to build with a patched
 ps3recomp, what each test checks, how to record and replay captures, and how to rebuild the renderer's shaders after
@@ -146,9 +163,13 @@ The renderer is tested without any game:
   banks, tiles bound and unbound under a target, tiles the renderer must refuse, and NV0039 copies through a tile.
 - **Program test.** [tests/programs.c](tests/programs.c) and the files beside it check that the renderer reads
   vertex and fragment programs correctly, without a GPU. They use instruction words from a test run on a real PS3,
-  programs built with PSL1GHT's `cgcomp` assembler, each hardware-rule setting both ways, and random and damaged
-  programs that the renderer must handle safely. Five more tests replay captures with `BRR_SHADER_DUMP=1` and check what
-  it prints.
+  programs built with PSL1GHT's `cgcomp` assembler, both choices for each rule about how a program is read, and random
+  and damaged programs that the renderer must handle safely. Five more tests replay captures with `BRR_SHADER_DUMP=1`
+  and check what it prints.
+- **Shader translation test.** The `hlsl` test ([tests/hlsl.c](tests/hlsl.c)) translates hand-made programs, draws
+  with them, and compares the pixels with values worked out by hand or measured on a real PS3. It also checks that the
+  renderer refuses programs it can't translate, and that random programs compile for both Direct3D 12 and Vulkan. It
+  needs a GPU and runs on Windows only.
 - **Captures and `brr_replay`.** A capture file records everything the renderer receives. `brr_replay` draws a
   capture again and compares the frame with a reference image. For an NV0039 copy, the capture holds the memory on
   both sides as it was before the copy, and `brr_replay` makes the copy again. The capture also records each tile
@@ -179,6 +200,10 @@ BaiserRSXRenderer is under the [Mozilla Public License 2.0](LICENSE).
 - [SDL3](https://github.com/libsdl-org/SDL) (zlib): the GPU API, window and input.
 - [stb](https://github.com/nothings/stb) (public domain or MIT): reads and writes the tests' PNG images. CMake
   downloads it for the tests only.
+- [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler) (DXC), by Microsoft: compiles the
+  translated shaders. CMake downloads it for the tests only, on Windows, and none of its files are in this repository.
+  Its release holds an MIT, an LLVM and a Microsoft licence file;
+  [docs/plan.md](docs/plan.md#credit-and-copied-third-party-code) has the details.
 - [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) (MIT), a recomp of Killzone 2: its patches to
   ps3recomp showed how to do occlusion queries, write-back of only the render targets the SPUs read, and pipelines
   loaded at start-up. Code comments name the patch behind each idea that is reused.
