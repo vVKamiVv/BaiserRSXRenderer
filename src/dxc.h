@@ -13,7 +13,7 @@ brr_dxc* brr_dxc_open(void);
 void brr_dxc_close(brr_dxc* d);
 /* Entry point "main", shader model 6.0. `stage` is BRR_VERTEX or BRR_FRAGMENT; `spirv` picks SPIR-V over DXIL. Returns
  * *size bytes to SDL_free, or NULL with the compiler's messages in SDL_GetError. shortcut: it cannot be cancelled, and
- * the worst programs of BRR_HLSL_MAX_INS take a quarter of an hour and up to 800 MiB, as DXIL or SPIR-V; bound its
+ * the worst programs of BRR_HLSL_MAX_INS take a quarter of an hour and up to 815 MiB, as DXIL or SPIR-V; bound its
  * time, for example with a child process, before a game's programs reach it. */
 void* brr_dxc_compile(brr_dxc* d, int stage, int spirv, const char* hlsl, size_t len, size_t* size);
 
