@@ -656,7 +656,8 @@ static void depth_round_trip(int fp, uint32_t bits)
         put_be(m + i * 4, (d << 8) | ((i * 37u) & 0xFFu), 4);
     }
     uint8_t* expect = (uint8_t*)malloc(pitch * h);
-    for (uint32_t i = 0; i < w * h; i++) put_be(expect + i * 4, zcleared(4, get_be(m + i * 4, 4), 0xA5A5A5A5u, bits), 4);
+    for (uint32_t i = 0; i < w * h; i++)
+        put_be(expect + i * 4, zcleared(4, get_be(m + i * 4, 4), 0xA5A5A5A5u, bits), 4);
     brr* r = make(0);
     zeta(r, 2, fp, MAIN, off, pitch, w, h);
     zclear(r, 0xA5A5A5A5u, bits);

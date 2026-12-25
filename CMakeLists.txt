@@ -51,6 +51,12 @@ target_include_directories(baiser_rsx PUBLIC include)
 target_link_libraries(baiser_rsx PUBLIC SDL3::SDL3-static PRIVATE brr_rsx_dispatch)
 brr_warnings(baiser_rsx)
 
+# The helper program that compiles shaders. It must be beside every program that calls brr_dxc_open (src/dxc.h).
+add_executable(brr_shader_compiler src/shader_compiler.c)
+target_link_libraries(brr_shader_compiler PRIVATE SDL3::SDL3-static)
+brr_warnings(brr_shader_compiler)
+add_dependencies(baiser_rsx brr_shader_compiler) # so a build of only the port's own program makes it too
+
 # ps3recomp with this repository's patches/ps3recomp applied, built here with its host harness as a test. ps3recomp
 # builds only with clang-cl on Windows: configure with -T ClangCL (Visual Studio) or the clang-cl compilers.
 set(BRR_PS3RECOMP_DIR "" CACHE PATH "A patched ps3recomp checkout, to build and test with the renderer")

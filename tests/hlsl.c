@@ -6,6 +6,7 @@
  * part compiles the cgcomp fixtures and random programs to both.
  */
 #include "dxc.h"
+#include "dxc_pipe.h"
 #include "hlsl.h"
 #include "programs_cgcomp.h"
 
@@ -1549,6 +1550,124 @@ static void test_compiles(void)
     CHECK(vps == 60 && fps == 60, "some random programs never reached DXC: %d vertex and %d fragment did", vps, fps);
 }
 
+/* ---- the helper program that runs DXC ---- */
+
+static const char k_small[] = "float4 main() : SV_Target { return 1; }";
+/* DXC unrolls this loop for DXIL, which takes it far longer than any limit here. */
+static const char k_slow[] = "float4 main(float4 p : SV_Position) : SV_Target"
+                             "{ float4 a = p; [unroll] for (int i = 0; i < 100000; i++) a = a * a + p; return a; }";
+
+static void compile_small(brr_dxc* d, const char* when)
+{
+    size_t n = 0;
+    void* bin = brr_dxc_compile(d, BRR_FRAGMENT, 0, k_small, sizeof k_small - 1, &n);
+    CHECK(bin && n, "a small shader %s: %s", when, SDL_GetError());
+    SDL_free(bin);
+}
+
+/* Helpers and plain processes that start at the same moment. Such a process gets a copy of every inheritable handle, so
+ * it can hold a helper's end of a pipe open after that helper has ended. */
+#define STARTERS 4
+static SDL_AtomicInt g_waiting;
+typedef struct starter {
+    const char* path; /* a plain process of this program, or NULL for a helper */
+    brr_dxc* helper;
+    SDL_Process* plain;
+} starter;
+static int SDLCALL start_together(void* user)
+{
+    starter* s = user;
+    SDL_AddAtomicInt(&g_waiting, -1);
+    while (SDL_GetAtomicInt(&g_waiting) > 0)
+        SDL_CPUPauseInstruction();
+    if (s->path)
+        s->plain = SDL_CreateProcess((const char*[]){s->path, NULL}, true);
+    else
+        s->helper = brr_dxc_open(5000);
+    return 0;
+}
+
+static void test_helper(void)
+{
+    /* A helper must not keep a file open that the game had open when the helper started. */
+    static const char k_file[] = "brr_hlsl_test.tmp";
+    FILE* f = fopen(k_file, "wb");
+    brr_dxc* d = brr_dxc_open(1000);
+    CHECK(f && !fclose(f) && !remove(k_file), "a file that was open when the helper started can't be deleted");
+    CHECK(d, "the helper with a limit of 1 s: %s", SDL_GetError());
+    if (!d)
+        return;
+    size_t n = 1;
+    const Uint64 t = SDL_GetTicks();
+    void* bin = brr_dxc_compile(d, BRR_FRAGMENT, 0, k_slow, sizeof k_slow - 1, &n);
+    const Uint64 ms = SDL_GetTicks() - t;
+    CHECK(!bin && !n && strstr(SDL_GetError(), "within 1000 ms"), "the slow shader: %s", SDL_GetError());
+    CHECK(ms >= 1000 && ms < 5000, "the slow shader was stopped after %d ms", (int)ms);
+    compile_small(d, "after the time limit");
+
+    /* DXC's parser recurses at each '!' until the stack ends. */
+    static char deep[1 << 20];
+    memset(deep, '!', sizeof deep);
+    memcpy(deep, "float4 main() : SV_Target { return ", 35);
+    memcpy(deep + sizeof deep - 4, "1; }", 4);
+    bin = brr_dxc_compile(d, BRR_FRAGMENT, 0, deep, sizeof deep, &n);
+    CHECK(!bin && !n && strstr(SDL_GetError(), "ended before"), "a crash in DXC: %s", SDL_GetError());
+    compile_small(d, "after a crash");
+
+    bin = brr_dxc_compile(d, BRR_FRAGMENT, 0, "nonsense", 8, &n);
+    CHECK(!bin && !n && strstr(SDL_GetError(), "error:"), "DXC's messages: %s", SDL_GetError());
+    compile_small(d, "after an error");
+    brr_dxc_close(d);
+
+    char* path = NULL;
+    CHECK(SDL_asprintf(&path, "%s" BRR_DXC_HELPER, SDL_GetBasePath()) >= 0, "out of memory");
+    starter starters[STARTERS] = {{path, NULL, NULL}, {NULL, NULL, NULL}, {path, NULL, NULL}, {NULL, NULL, NULL}};
+    SDL_Thread* threads[STARTERS];
+    SDL_SetAtomicInt(&g_waiting, STARTERS);
+    for (int i = 0; i < STARTERS; i++) {
+        threads[i] = SDL_CreateThread(start_together, "starter", &starters[i]);
+        if (!threads[i])
+            SDL_AddAtomicInt(&g_waiting, -1);
+    }
+    for (int i = 0; i < STARTERS; i++)
+        SDL_WaitThread(threads[i], NULL);
+    for (int i = 0; i < STARTERS; i++) {
+        if (starters[i].path)
+            continue;
+        CHECK(starters[i].helper, "a helper that starts beside other processes");
+        if (starters[i].helper)
+            brr_dxc_compile(starters[i].helper, BRR_FRAGMENT, 0, deep, sizeof deep, &n);
+        CHECK(strstr(SDL_GetError(), "ended before"), "a crash beside other processes: %s", SDL_GetError());
+    }
+    for (int i = 0; i < STARTERS; i++) {
+        brr_dxc_close(starters[i].helper);
+        SDL_KillProcess(starters[i].plain, true);
+        SDL_DestroyProcess(starters[i].plain);
+    }
+
+    /* The game ends in the middle of a compile, which closes the helper's stdin. */
+    const brr_dxc_request rq = {BRR_FRAGMENT, 0, sizeof k_slow - 1};
+    SDL_Process* p = SDL_CreateProcess((const char*[]){path, NULL}, true);
+    SDL_free(path);
+    CHECK(p, "the helper by itself: %s", SDL_GetError());
+    if (!p)
+        return;
+    SDL_IOStream* to = SDL_GetProcessInput(p);
+    CHECK(SDL_WriteIO(to, &rq, sizeof rq) == sizeof rq && SDL_WriteIO(to, k_slow, rq.size) == rq.size,
+          "the request: %s", SDL_GetError());
+    SDL_Delay(500); /* long enough for the compile to start */
+    CHECK(!SDL_WaitProcess(p, false, NULL), "the helper ended during a compile");
+    SDL_CloseIO(to);
+    int ended = 0;
+    for (int i = 0; i < 500 && !ended; i++) {
+        SDL_Delay(10);
+        ended = SDL_WaitProcess(p, false, NULL);
+    }
+    CHECK(ended, "the helper goes on compiling after the game has ended");
+    SDL_KillProcess(p, true);
+    SDL_DestroyProcess(p);
+}
+
 /* ---- set-up ---- */
 
 static int make_textures(void)
@@ -1621,7 +1740,7 @@ int main(void)
         return 1;
     }
     g_dev = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_SPIRV, true, NULL);
-    g_dxc = brr_dxc_open();
+    g_dxc = brr_dxc_open(BRR_DXC_LIMIT_MS);
     if (!g_dev || !g_dxc) {
         fprintf(stderr, "%s: %s\n", g_dev ? "DXC" : "GPU device", SDL_GetError());
         return 1;
@@ -1647,6 +1766,7 @@ int main(void)
     test_vp_address();
     test_vp_flow();
     test_compiles();
+    test_helper();
     brr_dxc_close(g_dxc);
     printf("%s, %s: %d failures\n", SDL_GetGPUDeviceDriver(g_dev), g_spirv ? "SPIR-V" : "DXIL", g_failures);
     SDL_DestroyGPUDevice(g_dev);

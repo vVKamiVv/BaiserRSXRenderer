@@ -609,7 +609,10 @@ static SDL_GPURenderPass* zs_pass(brr* r, const target* t, SDL_GPULoadOp load, c
 }
 
 /* A guest depth word's depth and stencil: Z16 is all depth, Z24S8 depth << 8 | stencil. The clear value is one. */
-static uint32_t zs_depth(const brr_surface_format* f, uint32_t word) { return f->bpp == 2 ? word & 0xFFFFu : word >> 8; }
+static uint32_t zs_depth(const brr_surface_format* f, uint32_t word)
+{
+    return f->bpp == 2 ? word & 0xFFFFu : word >> 8;
+}
 
 /* CLEAR_SURFACE's depth and stencil over [x0, x1) x [y0, y1): the clear value's bits, as recorded on a PS3. */
 static int zs_clear(brr* r, target* t, int z, int s, uint32_t raw, uint32_t x0, uint32_t y0, uint32_t x1,
