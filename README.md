@@ -84,11 +84,22 @@ which work out each pixel's colour. The computer's GPU can't run either kind, so
 for this now exists, in three stages:
 1. It reads a program of either kind and turns it into one common form.
 2. It writes that form as text in HLSL, Direct3D's shader language. It refuses the programs that it can't translate.
-3. It passes the text to DXC, Microsoft's shader compiler. DXC turns it into the form that Direct3D 12 or Vulkan takes.
+3. It passes the text to DXC, Microsoft's shader compiler, which runs in a small helper program. DXC turns the text
+   into the form that Direct3D 12 or Vulkan takes.
 
 Only a test uses stages 2 and 3. Nothing in the renderer calls them yet, so no draw uses a translated shader.
 [docs/building.md](docs/building.md#from-a-program-to-a-host-shader) explains both stages and lists the programs that
 are refused.
+
+DXC has no way to stop a compile, and a shader built to be slow can keep it busy for about a quarter of an hour. So
+the renderer's code does not load DXC into the game. It starts the helper program, `brr_shader_compiler`, which runs
+DXC and sends the finished shader back. Each compile has a time limit of 30 seconds. If a compile takes longer, or if
+DXC crashes, only the helper ends, not the game. The next compile starts the helper again. The helper also ends when
+the game ends.
+
+Two things have no limit yet: the helper's memory, and the time the graphics driver takes to compile the finished
+shader. The list "Known limits of shader programs" in [docs/building.md](docs/building.md#shader-programs) has the
+details.
 
 More about how the renderer handles the game's programs:
 - for some hardware rules, the sources disagree or say nothing, and no test on a real PS3 has settled them. The
@@ -101,8 +112,6 @@ More about how the renderer handles the game's programs:
   developers. [docs/building.md](docs/building.md#shader-programs) explains the output.
 
 Still to come in step 3 ([docs/plan.md](docs/plan.md#order-of-the-work) has the full list):
-- a limit on how long DXC can take. A program built to be slow can keep it busy for about a quarter of an hour. This
-  must be solved before the renderer gives DXC a game's shaders;
 - a stand-in shader, which draws until DXC has finished the real one;
 - a disk cache, which stores the finished shaders;
 - the draws themselves.
@@ -118,15 +127,26 @@ A port (a game's recomp project) applies both patches and turns the option on wh
 leave the option off keep ps3recomp's own renderer. For now the option works on Windows only. Linux and macOS
 come with ps3recomp's move from SDL2 to SDL3.
 
+A port that uses this renderer must ship two more files, in the same folder as its own executable. They are looked for
+nowhere else:
+- `brr_shader_compiler` (`brr_shader_compiler.exe` on Windows), the helper program that compiles shaders. CMake builds
+  it together with the renderer. Copy it from the renderer's part of the build folder;
+- `dxcompiler.dll`, which is DXC itself. A port's build does not download it. Take it from `dxc_2026_11_26.zip` in
+  [DXC's release `v1.10.2611`](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611), which the
+  tests use too. The 64-bit x86 file is in the folder `bin/x64`, the arm64 one in `bin/arm64`.
+
 The renderer is to be offered to [PSRecomp-AutoToolkits](https://github.com/Vorlain/PSRecomp-AutoToolkits), whose
 PS3 toolkit builds on ps3recomp.
 
 ## Building
 
-You need CMake 3.20 or newer, a C compiler, Git and an internet connection. On the first build, CMake downloads SDL3.
-For the tests, it also downloads stb and, on Windows, DXC. It always takes the same DXC release, and stops if the file
-is not the expected one. You don't have to install a shader compiler: the renderer's own shaders are in the
-repository, already compiled, and only a test uses DXC. From the repository folder, run:
+You need CMake 3.20 or newer, a C compiler, Git and an internet connection. The first time you run CMake, it downloads
+SDL3. For the tests, it also downloads stb and, on Windows, DXC. It always takes the same DXC release, and stops if the
+file is not the expected one. You don't have to install a shader compiler: the renderer's own shaders are in the
+repository, already compiled, and only a test uses DXC.
+
+The build makes the renderer, the helper program `brr_shader_compiler` and the tests. If you turn the tests off with
+`-DBRR_BUILD_TESTS=OFF`, it still makes the helper. From the repository folder, run:
 
 ```sh
 cmake -S . -B build
@@ -135,8 +155,9 @@ ctest --test-dir build -C Release
 ```
 
 The last command runs the tests. The build is tested on Windows only. With Visual Studio, all 23 tests pass on
-Direct3D 12 and on Vulkan. With `clang-cl`, Ninja and a patched ps3recomp, all 25 tests pass (the 23, plus two that
-check the patched ps3recomp). Metal, Linux and macOS are not tested yet.
+Direct3D 12 and on Vulkan. With `clang-cl`, Ninja and a patched ps3recomp, all 25 tests pass on both (the 23, plus two
+that check the patched ps3recomp). Metal and macOS are not tested yet. On Linux, only the code that starts, stops and
+talks to the helper program has been tried, with a stand-in for DXC.
 
 [docs/building.md](docs/building.md) covers the rest: how to pick Direct3D 12 or Vulkan, how to build with a patched
 ps3recomp, what each test checks, how to record and replay captures, and how to rebuild the renderer's shaders after
@@ -169,7 +190,9 @@ The renderer is tested without any game:
 - **Shader translation test.** The `hlsl` test ([tests/hlsl.c](tests/hlsl.c)) translates hand-made programs, draws
   with them, and compares the pixels with values worked out by hand or measured on a real PS3. It also checks that the
   renderer refuses programs it can't translate, and that random programs compile for both Direct3D 12 and Vulkan. It
-  needs a GPU and runs on Windows only.
+  tests the helper program too: a compile that takes too long is stopped, a crash inside DXC ends only the helper, the
+  next compile works again, and the helper ends when the program that started it ends. The test needs a GPU and runs
+  on Windows only.
 - **Captures and `brr_replay`.** A capture file records everything the renderer receives. `brr_replay` draws a
   capture again and compares the frame with a reference image. For an NV0039 copy, the capture holds the memory on
   both sides as it was before the copy, and `brr_replay` makes the copy again. The capture also records each tile

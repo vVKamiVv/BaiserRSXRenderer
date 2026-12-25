@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+### Added
+
 - The repository: licence, README and plan. No code yet.
 - Plan: the design from the research step. It covers the hook-table patches for ps3recomp, SDL3 workarounds,
   correct-by-default memory sync, new shader translators and testing without a game.
@@ -212,7 +214,7 @@
     `stderr` at its first draw, live or in `brr_replay` (see "Shader programs" in [docs/building.md](docs/building.md));
   - tests: the `programs` test (`brr_program_test`, no GPU) and five replay tests of the dump (`ucode_dump`,
     `ucode_far`, `ucode_noend`, `ucode_start`, `ucode_target`).
-- Shader programs: HLSL emitter and DXC loader (second part of step 3 of the plan). Both are internal (`src/`), the
+- Shader programs: HLSL emitter and DXC helper (second part of step 3 of the plan). Both are internal (`src/`), the
   public header `include/brr/brr.h` is unchanged, and nothing in the renderer calls them yet, so no draw uses them (to
   call them, see "From a program to a host shader" in [docs/building.md](docs/building.md)):
   - the emitter, `brr_hlsl_emit` (`src/hlsl.c`), writes a decoded program as HLSL 2021 text (HLSL is Direct3D's shader
@@ -232,14 +234,25 @@
     [docs/plan.md](docs/plan.md));
   - the emitter refuses programs flagged `INDIRECT`, `UNKNOWN`, `INVALID` or `UNSTRUCTURED`, programs of more than
     1632 instructions (`BRR_HLSL_MAX_INS`), and fragment programs with more than 768 inline constants;
-  - the DXC loader (`src/dxc.c`) compiles the text to DXIL or SPIR-V with DXC, Microsoft's DirectX Shader Compiler. It
-    loads `dxcompiler.dll` from the program's own folder and nowhere else;
-  - known limit: a compile can't be cancelled and has no time limit, and programs built to be slow took DXC about a
-    quarter of an hour. This must be solved before the renderer compiles a game's programs (see "Known limits of
-    shader programs" in [docs/building.md](docs/building.md));
-  - on Windows, when the tests are built, CMake downloads DXC `v1.10.2611` (pinned by URL and SHA-256) and copies
-    `dxcompiler.dll` beside the test;
+  - the DXC helper (`src/dxc.c`, `src/dxc_pipe.h` and `brr_shader_compiler` in `src/shader_compiler.c`) runs DXC,
+    Microsoft's DirectX Shader Compiler, in a separate process so compiles have a time limit (`BRR_DXC_LIMIT_MS`, 30 s)
+    and a DXC crash does not end the game. `brr_dxc_open(limit_ms)` takes the per-compile limit and starts one helper;
+    each thread needs its own. On failure (DXC error, timeout, crash or invalid reply), `brr_dxc_compile` returns
+    `NULL` with the reason in `SDL_GetError`; after a timeout, crash or invalid reply, the next compile starts a new
+    helper. The helper exits when the game ends, and inputs or outputs over 64 MiB are refused (see "From a program to
+    a host shader" in [docs/building.md](docs/building.md));
+  - known limits: helper memory and graphics-driver compile time are not bounded, a compile cannot be cancelled early,
+    the helper is not a sandbox, and heavy conditional SPIR-V shaders can exceed the 30 s limit. Only Windows has been
+    tested with the real DXC library; Linux was tested with a stand-in library and macOS has not been tried (see "Known
+    limits of shader programs" in [docs/building.md](docs/building.md) and "DXC." in [docs/plan.md](docs/plan.md));
+  - CMake always builds `brr_shader_compiler`, even with `BRR_BUILD_TESTS=OFF`. A port shipping the renderer must ship
+    both `brr_shader_compiler` (`.exe` on Windows) and `dxcompiler.dll` (`libdxcompiler.so` off Windows) beside its
+    executable; both are loaded from that folder and nowhere else. On Windows with tests enabled, CMake downloads DXC
+    `v1.10.2611` (pinned by URL and SHA-256) and copies `dxcompiler.dll` beside `brr_hlsl_test` and
+    `brr_shader_compiler`;
   - tests: the `hlsl` test (`brr_hlsl_test`, Windows only, needs a GPU) draws programs through the emitter, DXC and
     SDL3 and compares pixels with values worked out by hand, or measured on a real RSX (RPCS3 issue #19778). It also
-    checks each `brr_hlsl_policy` field set both ways, the limits and the refusals, and compiles random programs to
-    DXIL and SPIR-V.
+    checks each `brr_hlsl_policy` field set both ways, the limits and refusals, compiles random programs to DXIL and
+    SPIR-V, and tests the helper (time limit, DXC crash, DXC error text, recovery after each, open-file handle
+    inheritance, a crash while other concurrently started processes remain alive, and the helper exiting when the
+    running program ends mid-compile).

@@ -17,7 +17,8 @@ renderer through a callback table (`rsx_raw_hooks`).
   - **DXC**, Microsoft's DirectX Shader Compiler: the archive `dxc_2026_11_26.zip` of release `v1.10.2611`
     (`https://github.com/microsoft/DirectXShaderCompiler`), pinned by its SHA-256. CMake fetches it only on Windows
     and only when `BRR_BUILD_TESTS` is `ON`, because only the `hlsl` test uses it. The build copies its
-    `dxcompiler.dll` (the x64 or arm64 one, to match the compiler's target) beside `brr_hlsl_test`.
+    `dxcompiler.dll` (the x64 or arm64 one, to match the compiler's target) beside `brr_hlsl_test` and
+    `brr_shader_compiler`.
 
 You don't have to install a shader compiler: the renderer's own shaders are committed, already compiled, in
 `src/shaders/shaders.h` (see "Rebuilding the renderer's shaders").
@@ -35,12 +36,15 @@ ctest --test-dir build -C Release
 ```
 
 For single-configuration generators such as Ninja, pass `-DCMAKE_BUILD_TYPE=Release` at configure time and omit
-`--config Release` and `-C Release`. Executables (`brr_replay`, `brr_scenes`, `brr_memory_test`, `brr_program_test`
-and, on Windows, `brr_hlsl_test`) are written to `build/Release/` on multi-configuration generators and to `build/` on
-single-configuration generators.
+`--config Release` and `-C Release`. Executables (`brr_shader_compiler`, `brr_replay`, `brr_scenes`, `brr_memory_test`,
+`brr_program_test` and, on Windows, `brr_hlsl_test`) are written to `build/Release/` on multi-configuration generators
+and to `build/` on single-configuration generators.
 
-To build only the renderer library (`baiser_rsx` and `brr_rsx_dispatch`) without `brr_replay`, `brr_scenes` or the
-tests, pass `-DBRR_BUILD_TESTS=OFF`.
+To build only the renderer library (`baiser_rsx` and `brr_rsx_dispatch`) and its shader compiler helper
+(`brr_shader_compiler`) without `brr_replay`, `brr_scenes` or the tests, pass `-DBRR_BUILD_TESTS=OFF`. CMake always
+builds `brr_shader_compiler`, even with `BRR_BUILD_TESTS=OFF`, because the renderer runs DXC through it. Any port that
+ships the renderer must ship both `brr_shader_compiler` (`.exe` on Windows) and `dxcompiler.dll` (`libdxcompiler.so`
+off Windows) beside its executable (see "From a program to a host shader").
 
 ### Selecting the GPU backend
 
@@ -62,7 +66,7 @@ $env:SDL_GPU_DRIVER = "vulkan"; ctest --test-dir build -C Release
 On Windows the standalone suite has twenty-three tests. Elsewhere it has twenty-two, because the `hlsl` test is not
 built. In an MSVC Release build, all twenty-three pass on `direct3d12` and on `vulkan`. A `clang-cl` build with
 `ps3recomp` (below) runs twenty-five tests (the twenty-three standalone tests and two `ps3recomp` tests), and all pass.
-The program tests (`brr_program_test`), the HLSL emitter, the DXC loader and `brr_hlsl_test` also build with no
+The program tests (`brr_program_test`), the HLSL emitter, the DXC helper and `brr_hlsl_test` also build with no
 warnings under `clang-cl /W4`. `brr_program_test` runs with no errors under clang's AddressSanitizer and
 UndefinedBehaviorSanitizer. So does a separate check, not in the repository, that puts random programs through the
 decoders and the HLSL emitter.
@@ -254,9 +258,9 @@ On Windows, the standalone test suite runs twenty-three CTest cases (each `scene
     words, and their fragment constant offsets are checked against `cgcomp`'s own offset table.
 - **`hlsl`** (Windows only): runs `brr_hlsl_test` (`tests/hlsl.c`), which tests the whole path from a program to a
   pixel: the decoders, the HLSL emitter, DXC and SDL3 (see "From a program to a host shader"). It needs a GPU, and
-  `dxcompiler.dll` beside it, where the build puts it. It needs no capture. `SDL_GPU_DRIVER` picks the driver, and with
-  it DXIL or SPIR-V. The test draws with programs encoded by hand and compares one pixel of each colour target with
-  values worked out by hand. These draws check:
+  both `brr_shader_compiler` and `dxcompiler.dll` beside it, where the build puts them. It needs no capture.
+  `SDL_GPU_DRIVER` picks the driver, and with it DXIL or SPIR-V. The test draws with programs encoded by hand and
+  compares one pixel of each colour target with values worked out by hand. These draws check:
   - the arithmetic and compare instructions of both stages, and the fragment texture, pack and unpack instructions;
   - result scale, saturate and precision, source modifiers, half registers as the halves of full ones, conditions and
     `KIL`;
@@ -272,7 +276,11 @@ On Windows, the standalone test suite runs twenty-three CTest cases (each `scene
   - the four `cgcomp` programs above and 120 short random programs (60 of each stage) must compile to both DXIL and
     SPIR-V. Every add and multiply in the SPIR-V must carry the mark that forbids a driver to fuse it with another;
   - a chain of 1632 instructions, each using the result of the one before, must compile to both forms without
-    overflowing the stack. This check runs only on a driver that takes DXIL.
+    overflowing the stack. This check runs only on a driver that takes DXIL;
+  - the shader compiler helper (`brr_shader_compiler`): a slow compile stopped at its time limit, a crash inside DXC,
+    DXC's own error text, a compile after each of these, a file that was open when the helper started (which must still
+    be deletable), a crash while other concurrently started processes remain alive, and the helper ending when the
+    running program ends in the middle of a compile.
 - **`ucode_dump`**, **`ucode_far`**, **`ucode_noend`**, **`ucode_start`** and **`ucode_target`**: run `brr_replay`
   with `BRR_SHADER_DUMP=1` (see "Shader programs") on captures written by `tests/scenes.c`, and check its `stderr`:
   - `ucode_dump`: a draw with a vertex program at slot 10 (a real-RSX `RCP` word, then `END`) and a fragment program
@@ -485,7 +493,7 @@ starts.
 
 Step 1 ("Skeleton" in [docs/plan.md](plan.md)), the first five parts of step 2 ("Render targets and memory": colour
 targets, depth and stencil targets, swizzled render targets, `NV0039` copies and subchannel bindings, then tiled main
-memory) and the first two parts of step 3 ("Shaders": the program decoders, then the HLSL emitter and the DXC loader)
+memory) and the first two parts of step 3 ("Shaders": the program decoders, then the HLSL emitter and the DXC helper)
 implement the following.
 
 - FIFO subchannel tracking via `SET_OBJECT` (method 0) across all eight subchannels, starting from the default
@@ -507,9 +515,9 @@ implement the following.
 - Flips and present for up to 8 display buffers, each up to `4096x4096` (see "Display buffers").
 - Decoders for the game's vertex and fragment programs, with a disassembler. They run only for the `BRR_SHADER_DUMP`
   debug dump and in the tests; no draw uses them yet (see "Shader programs").
-- An emitter that writes a decoded program as HLSL (Direct3D's shader language), and a loader for DXC, which compiles
-  the HLSL for Direct3D 12 or Vulkan. Only the `hlsl` test uses them; nothing in the renderer calls them yet (see "From
-  a program to a host shader").
+- An emitter that writes a decoded program as HLSL (Direct3D's shader language), and a helper program
+  (`brr_shader_compiler`) that runs DXC to compile the HLSL for Direct3D 12 or Vulkan with a per-compile time limit.
+  Only the `hlsl` test uses them; nothing in the renderer calls them yet (see "From a program to a host shader").
 
 ### Render targets and guest memory
 
@@ -909,8 +917,10 @@ The host GPU can't run RSX microcode. Two pieces of code turn a decoded program 
 `hlsl` test calls them so far; nothing in the renderer does.
 
 1. The **emitter**, `brr_hlsl_emit` (`src/hlsl.c`), writes the program as text in **HLSL**, Direct3D's shader language.
-2. The **DXC loader** (`src/dxc.c`) passes the text to **DXC**, Microsoft's DirectX Shader Compiler. DXC compiles it to
-   **DXIL**, the form Direct3D 12 takes, or **SPIR-V**, the form Vulkan takes. The same text serves both.
+2. The **DXC helper** (`src/dxc.c`, `src/dxc_pipe.h` and `brr_shader_compiler` in `src/shader_compiler.c`) runs
+   **DXC**, Microsoft's DirectX Shader Compiler, in a separate process so each compile has a time limit and a crash
+   inside DXC does not end the game. DXC compiles the text to **DXIL**, the form Direct3D 12 takes, or **SPIR-V**, the
+   form Vulkan takes. The same text serves both.
 
 "Shaders" in [docs/plan.md](plan.md) explains the design: why one text serves both, what the text does with jumps and
 loops, and why the constants lie where they do.
@@ -951,16 +961,35 @@ To draw with an emitted shader:
   | 0 | `brr_vs_state`: the scale and offset to the host's clip space, and `TRANSFORM_BRANCH_BITS` | `brr_fs_state`: the transform of the pixel position (`WPOS`), and the fog parameters |
   | 1 and up, 256 constants to a buffer | Constants 0-511 in buffers 1 and 2, if the program reads any constant | The inline constants in program order, up to 768 in buffers 1 to 3 |
 
-To compile the text with DXC:
+To compile the text with DXC (`src/dxc.h`):
 
-- **Loading DXC.** `brr_dxc_open` loads `dxcompiler.dll` from the folder of the running program and nowhere else, so a
-  DLL planted in the working directory or on `PATH` is never run. The build puts the DLL beside `brr_hlsl_test` (see
-  "Prerequisites"). Any other program that calls `brr_dxc_open` must bring its own copy, from DXC's GitHub release. If
-  the DLL can't be loaded, `brr_dxc_open` returns `NULL` and `SDL_GetError` says why. Each thread needs a compiler of
-  its own.
-- **Compiling.** `brr_dxc_compile` returns the DXIL or SPIR-V bytes (shader model 6.0), which the caller frees with
-  `SDL_free`. On failure it returns `NULL`, with DXC's messages in `SDL_GetError`. The call waits until DXC has
-  finished, and nothing limits how long that takes (see "Known limits of shader programs").
+- **Required files.** Both `brr_shader_compiler` (`.exe` on Windows) and `dxcompiler.dll` (`libdxcompiler.so` off
+  Windows) must sit beside the running executable. Neither is searched for anywhere else, so a file planted in the
+  working directory or on `PATH` is never run. The build puts both beside the tests on Windows. A port takes
+  `brr_shader_compiler` from the build and `dxcompiler.dll` from DXC's GitHub release or the Vulkan SDK (the Windows
+  SDK's copy cannot produce SPIR-V).
+- **Starting the helper.** Call `brr_dxc_open(limit_ms)` to start one `brr_shader_compiler` process with a per-compile
+  time limit of `limit_ms` milliseconds (`BRR_DXC_LIMIT_MS` is 30 s, the renderer's limit). Each thread needs its own
+  `brr_dxc` handle, and the helper stays alive between compiles until `brr_dxc_close`. Start-up itself has a 30 s limit
+  (normally ~15 ms on Windows x64, but an antivirus scanner can delay process start for seconds). If the helper cannot
+  start, times out during start-up or cannot load DXC, `brr_dxc_open` returns `NULL` with the reason in `SDL_GetError`.
+- **Compiling.** Call `brr_dxc_compile(d, stage, spirv, hlsl, len, &size)` with `stage` set to `BRR_VERTEX` or
+  `BRR_FRAGMENT`, `spirv` non-zero for SPIR-V (0 for DXIL), and UTF-8 HLSL 2021 text (`main`, shader model 6.0). It
+  sends the text to the helper over `stdin` and reads the compiled shader back over `stdout`. On success, it returns a
+  buffer of `*size` bytes that the caller frees with `SDL_free`. Inputs and compiled outputs over 64 MiB
+  (`BRR_DXC_MAX_BYTES`) are refused.
+- **Errors, timeouts and crashes.** On any failure, `brr_dxc_compile` returns `NULL`, sets `*size` to 0 and puts the
+  reason in `SDL_GetError`:
+  - *DXC compile error or input over 64 MiB:* `SDL_GetError` holds DXC's messages (or the size error) and the helper
+    stays alive.
+  - *Time limit, crash or invalid reply:* if the compile exceeds `limit_ms`, the helper ends (for example from a crash
+    in DXC) or its reply is malformed or over 64 MiB, `brr_dxc_compile` terminates the helper and sets `SDL_GetError`.
+    The next `brr_dxc_compile` starts a new helper automatically (up to 30 s extra if an antivirus scanner delays
+    start-up).
+- **Lifetime and handles.** While a worker thread inside `brr_shader_compiler` runs DXC, the helper's main thread waits
+  on `stdin`. When the game exits or crashes, even mid-compile, `stdin` closes and the helper terminates immediately.
+  On Windows, the helper starts with no console window, disables Windows crash error windows, and inherits only its own
+  `stdin` and `stdout` pipe handles so it never holds the game's open files locked.
 
 #### The shader dump (`BRR_SHADER_DUMP`)
 
@@ -1045,18 +1074,27 @@ What else to know about the dump:
 
 Known limits of shader programs:
 
-- **A compile has no time limit.** `brr_dxc_compile` can't be cancelled, and DXC takes very long on some programs. The
-  emitter's limit of 1632 instructions bounds the text, not DXC's time. The slowest programs measured had 1632
-  instructions and were built to be slow. One took 972 s and 815 MiB of memory as DXIL; one took 895 s and 705 MiB as
-  SPIR-V. This must be solved before a game's programs reach DXC. Step 3 in "Order of the work" in
-  [docs/plan.md](plan.md) lists the options.
+- **What the time limit does not cover.** A slow compile stops at its time limit (`BRR_DXC_LIMIT_MS`, 30 s) and inputs
+  or outputs over 64 MiB are refused, but four limits remain:
+  - the helper's memory is not bounded, and each helper process uses its own memory (on Windows x64, a slow
+    1632-instruction test program peaked at 526 MiB within the 30 s limit, and up to 815 MiB without a limit);
+  - a compile cannot be cancelled before its time limit;
+  - the graphics driver's own compile time (when SDL3 creates the GPU shader from DXIL or SPIR-V) is not bounded;
+  - the helper is not a security sandbox: it runs with the game's OS permissions and isolates crashes and timeouts, not
+    untrusted code execution.
+- **Slow SPIR-V compiles can hit the limit.** On Windows x64, ordinary DXIL compiles finish well within 30 s, whereas
+  heavily conditional SPIR-V shaders that sample textures can exceed 30 s (for example, 36 s at 1024 instructions).
+  "DXC." in [docs/plan.md](plan.md) lists all measured compile times.
 - **The step limit bounds a program, not a draw.** Every emitted program ends, because its jumps and loops stop once
   one vertex or pixel has run 65536 instructions (see "Control flow" in [docs/plan.md](plan.md)). A large draw whose
   vertices or pixels reach that limit can still take seconds.
 - The HLSL emitter refuses some programs that the decoders accept and the dump prints (see "Refused programs" in "From
   a program to a host shader").
-- DXC is fetched and tested on Windows only. Elsewhere, `brr_dxc_open` looks for `libdxcompiler.so` beside the program,
-  but the build does not provide that file, and the loader has not been tested with it.
+- **Platform coverage.** CMake fetches DXC and tests with the real `dxcompiler.dll` on Windows only. On Linux, the
+  build does not provide `libdxcompiler.so` and the real library has not been tried; the helper and pipe code were
+  tested on Linux with a stand-in library for DXC (time limit, crash, restart, killing the parent mid-compile, and
+  eight concurrent threads). macOS has not been tried at all, and off Windows the helper currently looks only for
+  `libdxcompiler.so`.
 - The dump skips a fragment program when its read window runs past the end of mapped guest memory, even if the
   program itself ends before that point.
 
@@ -1071,7 +1109,7 @@ Known limits of shader programs:
 - Depth targets on a GPU backend that accepts neither DXIL nor SPIR-V shaders, such as Metal (see "Depth formats").
 - Clears of only some colour channels.
 - Draws, textures and occlusion queries.
-- Shaders in draws. The HLSL emitter and the DXC loader exist (see "From a program to a host shader"), but nothing in
+- Shaders in draws. The HLSL emitter and the DXC helper exist (see "From a program to a host shader"), but nothing in
   the renderer calls them. Step 3 in "Order of the work" in [docs/plan.md](plan.md) lists what is left, and the draw
   state, such as alpha test, that the emitter does not cover yet.
 - The 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) on the GPU. In `ps3recomp` they stay walker CPU copies, which

@@ -3,7 +3,7 @@
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
 order. Step 1 (the skeleton), the first five parts of step 2 (colour targets, depth and stencil targets, swizzled
 render targets, NV0039 memory-to-memory copies and FIFO subchannel bindings, then tiled main memory) and the first
-two parts of step 3 (the shader program decoders, then the HLSL emitter and the DXC loader) are done; see
+two parts of step 3 (the shader program decoders, then the HLSL emitter and the DXC helper) are done; see
 [building.md](building.md) for how to build and test them.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
@@ -214,20 +214,32 @@ devices, and the occlusion count was exact on both:
     makes every program end. It does not make a draw fast, because it counts for each vertex or pixel alone.
   - `KIL`, which discards a pixel, only marks it, and the discard comes after the program has run. SPIR-V's discard
     ends the pixel at once, but the pixels beside it still need its values to choose their mip levels.
-- **DXC.** `src/dxc.c` loads DXC as a library, `dxcompiler.dll`, instead of starting `dxc.exe` for each shader.
-  "Loading DXC" in [building.md](building.md) says where that file must be.
-  - A hand-written stand-in for a typical fragment program compiles to DXIL in a median of 10-17 ms this way.
-    Starting `dxc.exe` for the same shader took 21-24 ms. Its SPIR-V compile time hasn't been measured.
-  - DXC recurses along chains of instructions, and a long program can overflow a default stack of 1 MiB. Each compile
-    therefore runs on a thread with a 64 MiB stack.
-  - SPIR-V is compiled without optimisation (`-Od`), because the driver optimises it anyway. For a program of 1000
-    instructions, this cut DXC's time to a thirtieth. It saves little for a program that samples textures.
-  - A compile has no time limit yet. That must be solved before a game's programs reach DXC (see step 3 in "Order of
-    the work").
+- **DXC.** DXC runs in a separate helper program, `brr_shader_compiler` (`src/shader_compiler.c`), rather than inside
+  the game's process. DXC cannot cancel an in-flight compile, pathological programs can keep it busy for about 15
+  minutes, and a crash inside DXC would otherwise end the game. Running DXC out of process lets `src/dxc.c` enforce a
+  per-compile time limit (`BRR_DXC_LIMIT_MS`, 30 s) and restart the helper after a timeout or crash, while keeping one
+  helper process alive per thread between compiles. "From a program to a host shader" in [building.md](building.md)
+  covers calling `brr_dxc_open` and `brr_dxc_compile`, packaging the two required files, error recovery and handle
+  lifetime.
+  - Measured compile times through the helper on Windows x64 (starting the helper takes about 15 ms):
+    - a fragment program of one line: 6.1 ms (4.7 ms with DXC loaded into the calling program);
+    - a chain of 60 multiply-adds, one in five a texture sample: 12.2 ms as DXIL and 9.2 ms as SPIR-V; 400 instructions
+      of the same kind: about 70 ms;
+    - ordinary textured programs as DXIL: 512 instructions in 0.16 s, 1024 in 0.5 s, 1632 in 1.3 s;
+    - every instruction conditional, half precision, as DXIL: 512 instructions in 2.2 s, 1632 in 9.2 s;
+    - every instruction conditional, one in five a texture sample, as SPIR-V: 512 instructions in 8.2 s, 1024 in 36 s
+      (over the 30 s limit), 1632 over 45 s.
+  - DXC recurses along chains of instructions, and a long program can overflow a default 1 MiB stack. Each compile
+    therefore runs inside the helper on a thread with a 64 MiB stack.
+  - SPIR-V is compiled without optimisation (`-Od`), because the graphics driver optimises it anyway. For a
+    1000-instruction program, this cut DXC's time to a thirtieth; it saves little for programs that sample textures.
+    DXIL keeps DXC's optimiser on.
+  - Remaining limits (unbounded helper memory, no early cancel, unbounded driver compile time and non-sandboxed
+    execution) and platform test status (Windows tested with real `dxcompiler.dll`; Linux tested with a stand-in
+    library only; macOS untried) are detailed under "Known limits of shader programs" in [building.md](building.md).
   - Metal support comes later: SPIRV-Cross converts the SPIR-V to MSL.
   - Since DXC 1.8.2502, DXC signs DXIL itself, so `dxil.dll` isn't shipped.
-  - The Windows SDK's DXC can't produce SPIR-V. The Vulkan path needs DXC's GitHub release build or the Vulkan
-    SDK's.
+  - The Windows SDK's DXC can't produce SPIR-V. The Vulkan path needs DXC's GitHub release build or the Vulkan SDK's.
   - SDL_shadercross isn't used at run time. It has no releases yet. By default its HLSL-to-DXIL path runs DXC twice:
     HLSL to SPIR-V, back to HLSL through SPIRV-Cross, then to DXIL.
 - **Exact arithmetic.** Every value in the emitted text is `precise`, an HLSL keyword. DXC then neither reorders
@@ -337,17 +349,11 @@ the render targets' contents at the start of the frame.
      - the HLSL emitter (`src/hlsl.c`), which writes one HLSL text for each program and key. It refuses the programs
        that it can't translate; "Refused programs" in [building.md](building.md) lists them;
      - `brr_hlsl_policy`, one field for each of the nine unsettled hardware rules about values;
-     - the DXC loader (`src/dxc.c`), which compiles that text to DXIL or SPIR-V. Only the `hlsl` test calls the emitter
-       and the loader; nothing in the renderer does yet.
+     - the DXC helper (`src/dxc.c`, `src/dxc_pipe.h` and `brr_shader_compiler` in `src/shader_compiler.c`), which
+       compiles that text to DXIL or SPIR-V in a separate process with a per-compile time limit (`BRR_DXC_LIMIT_MS`,
+       30 s) so a slow compile can be stopped and a crash inside DXC does not end the game. Only the `hlsl` test calls
+       the emitter and the helper; nothing in the renderer does yet.
    - Left:
-     - **a bound on DXC's compile time. The renderer must not compile a game's programs without it.** A compile can't be
-       cancelled, and a program that the emitter accepts can take DXC a quarter of an hour ("Known limits of shader
-       programs" in [building.md](building.md) gives the measurements). Two options:
-       - run DXC in a child process with a timeout;
-       - turn DXC's optimiser off for DXIL too. The slowest DXIL program then took 16 s instead of 972 s. This shortens
-         a compile but sets no limit. Before it is chosen, the driver's own compile time and the speed of the resulting
-         shader must be measured. DXC also needs more stack this way, but 64 MiB was enough for a chain of 1632
-         instructions;
      - the interpreter shader and the disk cache;
      - drawing: tracking program changes, filling the uniform buffers, and sending the vertex data as the vertex
        attributes that the emitted shaders take (step 5 changes that);
@@ -507,5 +513,5 @@ fetches [stb](https://github.com/nothings/stb) (`stb_image.h` and `stb_image_wri
 On Windows, when `BRR_BUILD_TESTS` is `ON`, CMake also fetches the `v1.10.2611` release of Microsoft's
 [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler) (DXC) for the `hlsl` test. The release
 holds three licence files: `LICENCE-MIT.txt` (MIT), `LICENSE-LLVM.txt` (the LLVM licence) and `LICENSE-MS.txt`
-(Microsoft's own terms). No file from DXC is in this repository. `src/dxc.c` declares the three DXC interfaces it calls
-by hand, with the identifiers and the order of the methods taken from DXC's `dxcapi.h`.
+(Microsoft's own terms). No file from DXC is in this repository. `src/shader_compiler.c` declares the three DXC
+interfaces it calls by hand, with the identifiers and the order of the methods taken from DXC's `dxcapi.h`.
