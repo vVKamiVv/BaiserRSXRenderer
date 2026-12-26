@@ -3,7 +3,7 @@
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
 order. Step 1 (the skeleton), the first five parts of step 2 (colour targets, depth and stencil targets, swizzled
 render targets, NV0039 memory-to-memory copies and FIFO subchannel bindings, then tiled main memory) and the first
-two parts of step 3 (the shader program decoders, then the HLSL emitter and the DXC helper) are done; see
+three parts of step 3 (the shader program decoders, the HLSL emitter and the DXC helper, then drawing) are done; see
 [building.md](building.md) for how to build and test them.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
@@ -83,20 +83,23 @@ target by target.
 
 One backend, SDL3's GPU API, covers Direct3D 12, Vulkan and Metal. SDL3 gives no access to the native Direct3D 12,
 Vulkan or Metal objects underneath, so the renderer cannot fall back to the native API for a missing feature. Each
-missing feature is emulated with what SDL3's GPU API offers:
+missing feature is emulated with what SDL3's GPU API offers. A row that says "Planned" is not built yet; "Not
+implemented yet" in [building.md](building.md) says what draws do until then:
 
 | Missing in SDL3 | Emulation |
 |---|---|
-| Occlusion queries. Graphics shaders can't write to storage buffers or textures, so a fragment shader can't count either | An extra R32_FLOAT colour target with additive blending while a query is active. The renderer sums it when the game reads the report. Tested on Direct3D 12: the count is exact. |
-| Logic ops | The fragment shader reads a copy of the target. Only draws that enable a logic op pay for the copy. |
-| Depth bounds | The fragment shader tests a copy of the depth buffer. |
-| Separate stencil masks for front and back faces | Front and back faces are drawn as two draws. |
-| Point size on Direct3D 12 | Points are drawn as quads. |
-| Primitive restart | Strips are split on the CPU, or converted to lists. |
-| GPU copy between a buffer and a texture | A compute shader does the copy. |
+| Occlusion queries. Graphics shaders can't write to storage buffers or textures, so a fragment shader can't count either | Planned (step 6): an extra R32_FLOAT colour target with additive blending while a query is active. The renderer sums it when the game reads the report. Tested on Direct3D 12: the count is exact. |
+| Logic ops | Planned: the fragment shader reads a copy of the target. Only draws that enable a logic op pay for the copy. |
+| Depth bounds | Planned: the fragment shader tests a copy of the depth buffer. |
+| Separate stencil reference and masks for front and back faces | Planned: front and back faces are drawn as two draws. |
+| The blend constant's alpha as a factor for colour | `src/state.c` puts the alpha into the constant's colour channels. A blend that uses the constant's colour as well gets the colour for both. |
+| Point size on Direct3D 12 | Planned: points are drawn as quads. |
+| Primitive restart | The CPU converts every primitive to a list of points, lines or triangles, and starts a new strip or fan in that list at each restart index (`src/vertex.c`, and `order_vertices` in `src/brr.c`). |
+| Room for the samplers of a command buffer on Direct3D 12. SDL 3.4.22 keeps them in a heap of 2048 and takes a new heap only when that one is already full, so a draw whose samplers don't fit in the rest writes past its end (`D3D12_INTERNAL_WriteGPUDescriptors` in `SDL_gpu_d3d12.c`; Direct3D's debug layer reports error 646) | `src/brr.c` counts the samplers that a command buffer binds (`samplers`) and submits it before a draw that would not fit. |
+| GPU copy between a buffer and a texture | Planned: a compute shader does the copy. |
 | Working copies of depth textures. On Vulkan, SDL3 copies a texture's depth and stencil to and from buffers together, which Vulkan forbids. On Direct3D 12, it copies depth only as whole subresources (here, whole textures), so it can't move a rectangle of a depth target to or from memory, or copy part of one depth texture into another | The renderer's own shaders (`src/shaders`). A clear draws the depth from a uniform and sets the stencil through the stencil reference. A load uploads host depth values and stencil bytes as two textures; one draw writes the depth and sets the stencil to 0, then one draw per stencil bit sets that bit through the stencil write mask. Write-back draws the depth as guest bits into an R32_UINT texture. It reads the stencil back one bit per draw: an EQUAL stencil test passes only where the bit is set, and additive blending adds the bit's value into an R8_UNORM texture. The renderer downloads both and packs them into guest words on the CPU. A depth target that grows is written back and made again from guest memory, at the larger width and the larger height of its old and new sizes. Tested on Direct3D 12 and Vulkan: in the `memory` test, 65536 Z24S8 depth values, every Z16 depth value and every stencil value come back exact; in a one-off run, all 2^24 Z24S8 depth values, unorm and float. |
-| The base vertex in the shader's vertex ID | The base vertex is passed in a uniform, and draws use a first vertex of 0. |
-| A pipeline cache | The renderer caches the translated shader bytecode, and creates the pipelines a game needs at start-up. |
+| The base vertex in the shader's vertex ID | Planned (step 5): the base vertex is passed in a uniform, and draws use a first vertex of 0. Until then, no translated shader uses the vertex ID: the CPU writes the vertices in the order that the draw names them. |
+| A pipeline cache | The renderer keeps the shaders and pipelines it has made while it runs (`src/pipeline.c`). Planned: a disk cache of the translated shader bytecode, and creating the pipelines a game needs at start-up. |
 
 Every RSX surface and texture format has an SDL3 format on Direct3D 12 and Vulkan, with 2x and 4x MSAA. This was
 tested with one GPU vendor's drivers and with the two software devices below. D24S8 falls back to D32S8 where a
@@ -105,8 +108,7 @@ back into guest bits on write-back (see "Hardware facts"). 16-bit float depth (E
 exact value, which is always below 1. 24-bit float depth (E8M16) reaches values above 1 and infinity, but the host
 keeps depth only in the range 0 to 1. So D32_FLOAT_S8_UINT holds each guest value `d` as the float whose bits are
 `(d << 5) + 0x00800000`. These floats keep the guest values' order, are never denormal (a GPU may flush a denormal
-to 0), and are all below 2^-62, so all 2^24 values come back exact. Draws (step 3) will have to write depth in this
-form.
+to 0), and are all below 2^-62, so all 2^24 values come back exact. Draws can't write depth in this form yet.
 
 **CI without a GPU.** The format checks, pipeline creation and the occlusion count all passed on two software
 devices, and the occlusion count was exact on both:
@@ -150,7 +152,8 @@ devices, and the occlusion count was exact on both:
     back, restores access to its pages and logs the read. The mode costs nothing when off. It needs a second,
     unprotected mapping of the PS3's memory, so that the renderer's own reads (texture uploads, vertex fetch, the
     command-buffer walk) don't fault. ps3recomp doesn't provide that mapping yet.
-- Vertex data stays big-endian and in the PS3's formats. The vertex shader decodes it.
+- Vertex data stays big-endian and in the PS3's formats. The vertex shader decodes it. This comes in step 5; until then,
+  the CPU converts each vertex to 32-bit floats.
 
 ### Shaders
 
@@ -263,7 +266,8 @@ devices, and the occlusion count was exact on both:
   interpreter shader draws with it: one generic shader that runs the program's intermediate form, in a packed
   encoding, rather than its microcode. The interpreter then needs no decoding rules of its own; they all stay in the
   decoder. It must follow the same rules about values (`brr_hlsl_policy`) as the emitter. Otherwise a draw would change
-  when its compiled shader is ready. Compiled shaders go into a disk cache.
+  when its compiled shader is ready. Compiled shaders go into a disk cache. None of this is built yet: today the draw
+  that first uses a program waits for DXC, and compiled shaders are kept only while the renderer runs.
 
 ### Window and extras
 
@@ -327,13 +331,13 @@ the render targets' contents at the start of the frame.
    - Left:
      - G8B8, clears of the two wide float formats (`F_W16Z16Y16X16` and `F_W32Z32Y32X32`), and swizzled targets for
        those two formats (which need the 4-byte swizzle unit);
-     - the 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) and `NV0039` on the GPU, once draws exist and a PS3
-       test settles how `NV3089` clips, where it samples within a source pixel, how it filters and how it converts
-       formats (see "Open questions"). Until then, the 2D engines stay CPU copies made by `ps3recomp`'s walker
-       (reported to the renderer through the `guest_read` and `guest_wrote` hooks), and `NV0039` runs on the CPU in
-       this renderer.
+     - clears of, and draws to, swizzled surfaces that `WINDOW_OFFSET` moves;
+     - the 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) and `NV0039` on the GPU, once a PS3 test settles how
+       `NV3089` clips, where it samples within a source pixel, how it filters and how it converts formats (see "Open
+       questions"). Until then, the 2D engines stay CPU copies made by `ps3recomp`'s walker (reported to the renderer
+       through the `guest_read` and `guest_wrote` hooks), and `NV0039` runs on the CPU in this renderer.
 3. **Shaders (under way).**
-   - Done (see "Shader programs" in [building.md](building.md)):
+   - Done (see "Shader programs" and "Drawing" in [building.md](building.md)):
      - the vertex program decoder: it reads the RSX's 544-slot transform program store from the slot in
        `VP_START_FROM_ID`, and decodes only the slots the program can reach through jumps, calls and `END`;
      - the fragment program decoder: it reads the program from guest memory at `SHADER_PROGRAM`, slot by slot, to
@@ -351,21 +355,27 @@ the render targets' contents at the start of the frame.
      - `brr_hlsl_policy`, one field for each of the nine unsettled hardware rules about values;
      - the DXC helper (`src/dxc.c`, `src/dxc_pipe.h` and `brr_shader_compiler` in `src/shader_compiler.c`), which
        compiles that text to DXIL or SPIR-V in a separate process with a per-compile time limit (`BRR_DXC_LIMIT_MS`,
-       30 s) so a slow compile can be stopped and a crash inside DXC does not end the game. Only the `hlsl` test calls
-       the emitter and the helper; nothing in the renderer does yet.
+       30 s) so a slow compile can be stopped and a crash inside DXC does not end the game;
+     - drawing with those shaders (the "draws" section of `src/brr.c`, `src/vertex.c`, `src/state.c` and
+       `src/pipeline.c`): vertices from arrays, indexed arrays, inline arrays and immediate vertices, converted on the
+       CPU and sent as the vertex attributes that the emitted shaders take (step 5 changes that); every primitive, as a
+       list; the viewport, clip and depth range; depth and stencil tests, blending, colour masks, culling and depth
+       offset; the uniform buffers; and caches of shaders and pipelines in memory.
    - Left:
-     - the interpreter shader and the disk cache;
-     - drawing: tracking program changes, filling the uniform buffers, and sending the vertex data as the vertex
-       attributes that the emitted shaders take (step 5 changes that);
-     - the draw state that the emitter does not cover: alpha test, sRGB output, point sprites, flat shading, user clip
-       planes, the mask of vertex outputs in use (`VP_RESULT_EN`) and depth clamp;
+     - the interpreter shader and the disk cache. Until they exist, a new program makes the game wait for DXC;
+     - the draw state, surface formats and details of blending and stencil that draws don't handle yet, and indices
+       sent through the command stream. "Not implemented yet" in [building.md](building.md) lists them;
+     - dropping only the shaders and pipelines that were not used lately when too many are kept, instead of all of them;
+     - recovery when the graphics driver resets the GPU, which it may do when one draw takes seconds;
      - a structuring pass, which would rewrite a fragment program whose blocks do not nest as nested blocks. The emitter
        refuses such programs until the pass exists.
-4. **Textures.**
+4. **Textures.** Until this step, each texture reads as white.
    - Every format, with swizzled and tiled layouts.
    - LOD bias and anisotropic filtering.
    - Changes found by tracking writes rather than by hashing.
-5. **Vertex data** read in the vertex shader.
+5. **Vertex data** read in the vertex shader. Then draws are measured, and what shows up is made cheaper: today every
+   draw decodes both its programs again and has a render pass of its own, and every submission has its own vertex
+   buffers.
 6. **Occlusion queries** with the blend counter, and conditional rendering.
 7. **A first game.** Project Pyrrhus (Killzone 2), compared with ps3recomp's live-draw renderer and with RPCS3.
 8. **Enhancements.** Internal resolution, MSAA, texture packs.
@@ -394,12 +404,12 @@ out the same way. Their defaults are set in `brr_hlsl_policy_default` (`src/hlsl
 | 24-bit float depth | E8M16 with bias 127: the fp32 bits shifted right by 7. Depth values above 1 are stored. A clear stores the clear value's bits unchanged. Coded in `brr_depth_to_host` (`src/surface.c`) and `src/shaders/pack.frag.hlsl`; pinned by `tests/memory.c`. | The PS3 output of a depth-format test, posted on RPCS3 issue #19726. RPCS3 PR #19758 changed RPCS3 to match it. |
 | Depth surfaces in guest memory | Each pixel is one big-endian word. Z16: a u16 of unorm16 depth. Z24S8: a u32 with unorm24 depth in bits 31-8 and stencil in bits 7-0. When bit 12 of CONTROL0 (0x03B0) is set, the depth is a float. Z16 then holds E4M12: no sign bit, a 4-bit exponent E, a 12-bit mantissa M and bias 16, worth 2^(E-16)(1 + M/4096), or M * 2^-27 when E is 0. Depth of 1 or more is stored as 0xFFFF, the largest value, just below 1. Z24S8 then holds E8M16 (the row above) in bits 31-8, and the stencil stays in bits 7-0. Coded in `src/surface.c` (`brr_zeta_format`, `brr_depth_to_host`) and `src/shaders/pack.frag.hlsl`; pinned by `tests/memory.c`. | The layouts, both float encodings and E4M12's saturation (depth 1 and 2 both stored as 0xFFFF): the PS3 output of the depth-format test on RPCS3 issue #19726. CONTROL0's bit: RPCS3's `rpcs3/Emu/RSX/rsx_decode.h`, read for the fact only. |
 | Depth and stencil clear value | CLEAR_SURFACE writes ZSTENCIL_CLEAR_VALUE's bits as they are, in all four depth formats: the low 16 bits for Z16, and for Z24S8 bits 31-8 as depth and bits 7-0 as stencil. Depth and stencil are cleared together or alone, over the same area as a colour clear. Z16 has no stencil, so a stencil-only clear of Z16 does nothing. Coded in `zs_clear` (`src/brr.c`) and pinned by `tests/memory.c`. | The same PS3 output on RPCS3 issue #19726: a clear stores the clear value's bits raw in all four formats. |
-| Swizzled render targets | `SURFACE_FORMAT` (`0x0208`) type 2 (bits 8-11). Size is `2^lw` x `2^lh` from bits 16-23 (`lw`) and 24-31 (`lh`), up to `8192x8192`; clears clip to the scissor, surface clip and that size. Surface pitches are ignored: pixels are packed into one run of `width * height * bytes per pixel` bytes in 2D Morton order (interleaving the bits of pixel coordinates `(x, y)` from the lowest bit up, an `x` bit then a `y` bit, while both have bits left, then the longer axis's remaining bits in order). The depth (zeta) surface is swizzled whenever the colour surface is, at the same size with its own pixel size. Antialiased swizzled surfaces and those larger than `8192x8192` are skipped with a warning; formats wider than 4 bytes are skipped with a warning because the 4-byte swizzle unit below is not coded yet. Coded in `brr_swizzle_masks`, `brr_deposit` and `brr_extract` (`src/surface.c`) and `on_clear`, `surface_target`, `bind_target`, `swz_row` and `written_bytes` (`src/brr.c`); pinned by `tests/memory.c`. | Mesa's nv30 driver: `nv30_state_validate.c` sets one type field for colour and zeta and writes the log2 sizes; `nv30_transfer.c` (`swizzle2d_ptr`) gives the Morton order; `nv30_miptree.c` never swizzles an antialiased miptree (surface). RPCS3 (read for facts only): `RSXGraphEngine.cpp` ("packed render", ignoring the surface pitch) and `TextureUtils.cpp` (`calculate_z_index`). No PS3 test recorded. |
+| Swizzled render targets | `SURFACE_FORMAT` (`0x0208`) type 2 (bits 8-11). Size is `2^lw` x `2^lh` from bits 16-23 (`lw`) and 24-31 (`lh`), up to `8192x8192`; clears and draws clip to the scissor, surface clip and that size. Surface pitches are ignored: pixels are packed into one run of `width * height * bytes per pixel` bytes in 2D Morton order (interleaving the bits of pixel coordinates `(x, y)` from the lowest bit up, an `x` bit then a `y` bit, while both have bits left, then the longer axis's remaining bits in order). The depth (zeta) surface is swizzled whenever the colour surface is, at the same size with its own pixel size. Antialiased swizzled surfaces, those larger than `8192x8192` and those moved by `WINDOW_OFFSET` are skipped with a warning; formats wider than 4 bytes are skipped with a warning because the 4-byte swizzle unit below is not coded yet. Coded in `brr_swizzle_masks`, `brr_deposit` and `brr_extract` (`src/surface.c`) and `surface_swizzle`, `surface_target`, `bind_target`, `swz_row` and `written_bytes` (`src/brr.c`); pinned by `tests/memory.c`. | Mesa's nv30 driver: `nv30_state_validate.c` sets one type field for colour and zeta and writes the log2 sizes; `nv30_transfer.c` (`swizzle2d_ptr`) gives the Morton order; `nv30_miptree.c` never swizzles an antialiased miptree (surface). RPCS3 (read for facts only): `RSXGraphEngine.cpp` ("packed render", ignoring the surface pitch) and `TextureUtils.cpp` (`calculate_z_index`). No PS3 test recorded. |
 | Swizzle unit for texels wider than 4 bytes | 4-byte words, not whole texels. ps3recomp swizzles whole texels, which is wrong. | RPCS3 PR #18627 made this change and fixed three games. |
 | Tiled main memory | The tile address formula that matches the PS3 dump: RPCS3's formula and ps3recomp's `rsx_tile_address` both match it. A main-memory tile's offset and size must be multiples of 64 KB (`CELL_GCM_TILE_ALIGN_OFFSET` and `CELL_GCM_TILE_ALIGN_SIZE`), its pitch must be one `cellGcmSetTile` accepts (512 bytes to 64 KB: 1, 3, 5, 7 or 13 times a power of two times 256), and it must end at least one 64-row band below 4 GB so block numbers fit in 32 bits; any other main-memory tile is taken as unbound with a one-time warning. Local-memory tiles are ignored under ps3recomp's model (not a recorded hardware test). The bank comes from bits 4-5 of the tile word; the `tile` hook passes `cellGcmSetTile`'s stored `bank` argument, which the renderer masks to 0-3. Coded in `third_party/ps3recomp/rsx_tiling.h` (`rsx_tile_address`) and `take_tiles`, `tile_window`, `view_copy`, `surface_layout` and `nv0039_tiled` (`src/brr.c`); pinned by `tests/memory.c` and `tests/scenes.c`. | The formula: a PS3 dump of tiled main memory at pitch 8192, banks 0-3 (RPCS3 PR #19785). The bank bits: RPCS3 PR #20071, which fixed a game. The 64 KB alignment constants (`CELL_GCM_TILE_ALIGN_OFFSET` and `CELL_GCM_TILE_ALIGN_SIZE`): RPCS3's `rpcs3/Emu/RSX/gcm_enums.h`, read for the values only. |
-| Colour surfaces in guest memory | Each pixel is one big-endian word: 16 bits for R5G6B5 and X1R5G5B5, 8 for B8, 32 for the other formats. The two float formats store one big-endian word per component (16-bit halves for W16Z16Y16X16, 32-bit floats for W32Z32Y32X32) in the order X, Y, Z, W. The X formats (X1R5G5B5, X8R8G8B8, X8B8G8R8) write their unused bits as 0 (Z variants) or 1 (O variants). G8B8: unknown (see "Open questions"). Coded in `src/surface.c`; `tests/memory.c` pins the 11 formats that have clears; the two float formats have no target until they have clears. | The byte swaps and channel order that RPCS3 applies to each surface format when it moves one to or from guest memory (`rpcs3/Emu/RSX/GL/GLRenderTargets.cpp`, `GLTexture.cpp`), and its comment "Prefix o = 1, z = 0". No PS3 test recorded. |
+| Colour surfaces in guest memory | Each pixel is one big-endian word: 16 bits for R5G6B5 and X1R5G5B5, 8 for B8, 32 for the other formats. The two float formats store one big-endian word per component (16-bit halves for W16Z16Y16X16, 32-bit floats for W32Z32Y32X32) in the order X, Y, Z, W. The X formats (X1R5G5B5, X8R8G8B8, X8B8G8R8) write their unused bits as 0 (Z variants) or 1 (O variants). G8B8: unknown (see "Open questions"). Coded in `src/surface.c`; `tests/memory.c` pins the 11 formats that have clears, and `tests/draw.c` a pixel that a draw writes in W16Z16Y16X16. No test covers W32Z32Y32X32 yet. | The byte swaps and channel order that RPCS3 applies to each surface format when it moves one to or from guest memory (`rpcs3/Emu/RSX/GL/GLRenderTargets.cpp`, `GLTexture.cpp`), and its comment "Prefix o = 1, z = 0". No PS3 test recorded. |
 | Colour clear value | CLEAR_SURFACE writes COLOR_CLEAR_VALUE's bits as one pixel of the surface's format: the low 16 bits for a 16-bit format, the low 8 bits for B8, all 32 bits for the 32-bit formats. The two float formats: unknown (see "Open questions"). Coded in `brr_clear_value` (`src/surface.c`) and pinned by `tests/memory.c`. | Mesa's nv30 driver packs the clear colour in the surface's own format (`src/gallium/drivers/nouveau/nv30/nv30_clear.c`, `pack_rgba`). No PS3 test recorded. |
-| Anti-aliasing sample positions | Unknown. Anti-aliased surfaces are drawn supersampled, one pixel per sample, instead of with host MSAA. The positions go in one table. | None recorded |
+| Anti-aliasing sample positions | Unknown. Anti-aliased surfaces are drawn supersampled, one pixel per sample, instead of with host MSAA. For now the samples lie on a regular grid; the RSX's positions are to go in one table. | None recorded |
 | Subchannel bindings | `SET_OBJECT` (method 0) binds a 32-bit object handle to one of the eight FIFO subchannels `(method >> 13) & 7`. Until a `SET_OBJECT` arrives, `libgcm`'s initial bindings apply: 0 `NV4097` (`0x31337000`), 1 `NV0039` (`0x31337303`), 2 unbound, 3 `NV3062` (`0x313371C3`), 4 `NV309E` (`0x31337A73`), 5 `NV308A` (`0x31337808`), 6 `NV3089` (`0x3137AF00`), 7 the driver object (`0xCAFEBABE`). Binding an unknown handle with `SET_OBJECT` prints a one-time warning on `stderr`, and later methods on that subchannel are ignored. Coded in `libgcm_objects`, `object_of` and `hook_method` (`src/brr.c`); pinned by `tests/memory.c`. | RPCS3's reset image (`rpcs3/Emu/RSX/rsx_methods.cpp`, read for facts only); PSL1GHT's `librsx` uses the same subchannels. No PS3 test recorded. |
 | NV0039 (memory to memory) | `BUFFER_NOTIFY` (`0x0328`) copies `LINE_COUNT` (`0x0320`) lines of `LINE_LENGTH` (`0x031C`) bytes from `OFFSET_IN` (`0x030C`) to `OFFSET_OUT` (`0x0310`), lines signed `PITCH_IN` (`0x0314`) and `PITCH_OUT` (`0x0318`) bytes apart. `FORMAT` (`0x0324`) bits 0-7 set the source byte stride and bits 8-15 the destination byte stride (1-4: one byte read every in-stride bytes, one written every out-stride bytes). `DMA_IN` (`0x0184`) and `DMA_OUT` (`0x0188`) accept `0xFEED0000` (local) or `0xFEED0001` (main), reset to main in and local out. Overlapping source and destination copy as if the whole source were read first. Zero `LINE_LENGTH` or `LINE_COUNT` does nothing. Non-memory DMA handles, strides outside 1-4, over 64 MB copied (`LINE_LENGTH * LINE_COUNT`), a source or destination byte span over 64 MB, or spans outside the 4 GB offset range skip the copy with a one-time warning; unmapped guest memory skips it with a separate one-time warning. Coded in `nv0039_copy` and `brr_create` (`src/brr.c`); pinned by `tests/memory.c` and `tests/scenes.c`. | Method offsets, reset DMAs, signed pitches, byte strides and overlap buffering: RPCS3 (`rpcs3/Emu/RSX/NV47/HW/nv0039.cpp` and `rsx_methods.cpp`, read for facts only). Split limits (at most 2047 lines of at most `0x3FFFFF` bytes, pitches within `+-32768`): PSL1GHT's `rsxSetTransferData`. No PS3 test recorded. |
 | Fragment program slots and offsets (`brr_policy`) | `fp_data_slot` = `TYPE2_ALU`: a 16-byte inline-constant slot follows each instruction that is not a flow op and has a source field of type 2 (constant). The decoder also tries the three other rules on every program: `TYPE2_ALU_NOFENCE` (not after `FENCT` or `FENCB` either), `READ` (only when a source the op reads is of type 2) and `TYPE2_ANY` (after flow ops too). `fp_branch_base` = `START`: the dword offsets of `IF`, `LOOP`, `REP` and `CAL` count from the program's first slot (`FIRST_OP`: from the first slot that is not a `NOP`). `fp_max_slots` = 8192: a program with no `END` within 8192 slots is refused. The field is clamped to 1-16384. Coded in `fp_takes_slot`, `fp_scan`, `fp_offset_to_slot` and `brr_fp_decode` (`src/fp_decode.c`); pinned by `tests/program_fp.c` and `tests/program_common.c`. | `fp_data_slot`: RPCS3's `ProgramStateCache.cpp`, whose `NOP` case is marked "verified on real hardware", and cgcomp's `compilerfp.cpp`. `fp_branch_base`: Mesa's `nvfx_fragprog.c` and cgcomp count from slot 0; RPCS3's start finder skips leading `NOP`s. `fp_max_slots`: Mesa's `nv30_screen.c` caps a fragment program at 4096 instructions, and each may carry a constant slot. RPCS3 read for facts only. No PS3 test recorded. |
@@ -433,7 +443,22 @@ out the same way. Their defaults are set in `brr_hlsl_policy_default` (`src/hlsl
   - whether the RSX masks oversized `NV0039` fields (such as line count, line length or pitches) in hardware, or
     whether the 2047-line and `0x3FFFFF`-byte limits are `libgcm`'s own split limits;
   - how `NV3089` (scaled image copies) applies its clip rectangle, where it samples within a source pixel, how it
-    filters and how it converts between formats: `ps3recomp`'s walker and RPCS3 do these differently.
+    filters and how it converts between formats: `ps3recomp`'s walker and RPCS3 do these differently;
+  - what a vertex array of type 0 is. Mesa's header (`nv30-40_3d.xml.h`) calls it `B8G8R8A8_UNORM`, RPCS3 reads bytes
+    from 0 to 255, and ps3recomp takes it for no array. This renderer does not read such an array and says so once
+    (`find_attributes` in `src/brr.c`);
+  - what a vertex array with a frequency divider of 1 does when its bit in `FREQUENCY_DIVIDER_OPERATION` is set. This
+    renderer gives every vertex of the draw element 0, as ps3recomp does, which found this in a game
+    (`rsx_vertex_formats.h`); RPCS3 reads one element for each vertex (`element_of` in `src/brr.c`);
+  - which diagonal splits a quad of a quad strip into two triangles. This renderer splits it from its first corner to
+    its fourth (`brr_prim_list` in `src/vertex.c`). RPCS3 draws the strip as a triangle strip, which splits it from the
+    second to the third. The two differ only where the values at the four corners do not lie in one plane;
+  - what `WINDOW_OFFSET` counts on an antialiased surface. This renderer counts pixels in both directions; RPCS3 scales
+    x to samples but not y, so with two rows of samples to a pixel its y counts rows of samples (`take_surface` in
+    `src/brr.c`);
+  - the unit of a depth offset on a Z16 surface. This renderer assumes 2^-16, the format's smallest step
+    (`brr_draw_state_get` in `src/state.c`). No source settles it. "Where the draw state goes" in
+    [building.md](building.md) has the unit for Z24S8 and the units that the host's drivers count in.
 - Program facts no recorded test covers yet, each with the PS3 test that would settle it. There is one for each field
   of `brr_policy` and, in the last nine items, of `brr_hlsl_policy` (see "Hardware facts"). Each test draws with the
   program and reads the result back as a colour. Where two settings give nearly equal values, the program subtracts
@@ -498,11 +523,12 @@ behind each reused idea. Any code copied from it goes in its own file with its M
 Tables copied from Mesa's nv30 driver (MIT) go in their own files, with the MIT notice and the Mesa commit they came
 from. RPCS3 (GPL-2.0) is read for design and hardware facts only; none of its code is copied.
 
-The shader program decoders take their field positions and opcodes, as facts, from Mesa's nv30 headers
-(`nvfx_shader.h`, `nv40_vertprog.h`), envytools' `xf/isa.rst`, cgcomp, and RPCS3's `RSXFragmentProgram.h` and
-`RSXVertexProgram.h`. No Mesa, envytools, cgcomp or RPCS3 code is copied. In the tests, `tests/programs_cgcomp.h`
-holds instruction words that PSL1GHT's cgcomp (MIT, commit `63bed9b`) assembled from assembly text written for this
-repository. `tests/program_vp.c` and `tests/hlsl.c` hold the public real-RSX instruction words of RPCS3 issue #19778.
+The shader program decoders take their field positions and opcodes, as facts, from Mesa's nv30 headers (`nvfx_shader.h`,
+`nv40_vertprog.h`), envytools' `xf/isa.rst`, cgcomp, and RPCS3's `RSXFragmentProgram.h` and `RSXVertexProgram.h`. The
+draw code (`src/state.c` and `src/vertex.c`) takes its register addresses and values, as facts, from Mesa's nv30 driver
+and RPCS3. No Mesa, envytools, cgcomp or RPCS3 code is copied. In the tests, `tests/programs_cgcomp.h` holds instruction
+words that PSL1GHT's cgcomp (MIT, commit `63bed9b`) assembled from assembly text written for this repository.
+`tests/program_vp.c` and `tests/hlsl.c` hold the public real-RSX instruction words of RPCS3 issue #19778.
 
 `rsx_dispatch.c`, `rsx_dispatch.h` and `rsx_tiling.h` are vendored from ps3recomp at `e85647a` (MIT) in
 [third_party/ps3recomp/](../third_party/ps3recomp/) with its [LICENSE](../third_party/ps3recomp/LICENSE);
@@ -511,7 +537,8 @@ fetches [stb](https://github.com/nothings/stb) (`stb_image.h` and `stb_image_wri
 `BRR_BUILD_TESTS` is `ON`, for PNG reading and writing in `brr_replay` and `brr_scenes`.
 
 On Windows, when `BRR_BUILD_TESTS` is `ON`, CMake also fetches the `v1.10.2611` release of Microsoft's
-[DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler) (DXC) for the `hlsl` test. The release
-holds three licence files: `LICENCE-MIT.txt` (MIT), `LICENSE-LLVM.txt` (the LLVM licence) and `LICENSE-MS.txt`
-(Microsoft's own terms). No file from DXC is in this repository. `src/shader_compiler.c` declares the three DXC
-interfaces it calls by hand, with the identifiers and the order of the methods taken from DXC's `dxcapi.h`.
+[DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler) (DXC) for the tests that draw with
+shader programs. The release holds three licence files: `LICENCE-MIT.txt` (MIT), `LICENSE-LLVM.txt` (the LLVM licence)
+and `LICENSE-MS.txt` (Microsoft's own terms). No file from DXC is in this repository. `src/shader_compiler.c` declares
+the three DXC interfaces it calls by hand, with the identifiers and the order of the methods taken from DXC's
+`dxcapi.h`.

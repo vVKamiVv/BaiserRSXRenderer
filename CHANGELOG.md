@@ -29,8 +29,7 @@
     SDL3 texture format with the same bits (G8B8 has none yet). Write-back stores each pixel in the RSX's big-endian
     layout and sets the unused bits of the X formats (such as X8R8G8B8) to 0 or 1, as the format's name says;
   - colour clears write `COLOR_CLEAR_VALUE` as one pixel of the surface's own format. Clears of G8B8 and of the two
-    float formats are skipped with a one-time warning, so no target of those exists yet. Depth and stencil clears are
-    ignored;
+    float formats are skipped with a one-time warning;
   - a new target is loaded from guest memory. Before a clear into a target or a flip that shows it, the renderer
     reloads the rows that something else wrote since it last looked. It finds them by hashing each row, or skips the
     check while ps3recomp's page-write watch says nothing wrote the target's pages;
@@ -186,7 +185,7 @@
     tiles, tiled `NV0039` copies and tiled captures, verified against `rsx_tile_address`. Two new golden replay scenes
     (`tiled_target`, `tile_after_draw`) test tiled loading and tile changes after a draw.
 - Shader programs: decoders, intermediate form and disassembler (first part of step 3 of the plan). The decoders are
-  internal (`src/`), the public header `include/brr/brr.h` is unchanged, and no draw uses them yet:
+  internal (`src/`), and the public header `include/brr/brr.h` is unchanged:
   - the vertex program decoder (`src/vp_decode.c`) reads the RSX's 544-slot transform program store from the slot in
     `VP_START_FROM_ID`, and decodes only the slots the program can reach through jumps, calls and `END`;
   - the fragment program decoder (`src/fp_decode.c`) reads the program from guest memory at `SHADER_PROGRAM`, slot by
@@ -214,9 +213,9 @@
     `stderr` at its first draw, live or in `brr_replay` (see "Shader programs" in [docs/building.md](docs/building.md));
   - tests: the `programs` test (`brr_program_test`, no GPU) and five replay tests of the dump (`ucode_dump`,
     `ucode_far`, `ucode_noend`, `ucode_start`, `ucode_target`).
-- Shader programs: HLSL emitter and DXC helper (second part of step 3 of the plan). Both are internal (`src/`), the
-  public header `include/brr/brr.h` is unchanged, and nothing in the renderer calls them yet, so no draw uses them (to
-  call them, see "From a program to a host shader" in [docs/building.md](docs/building.md)):
+- Shader programs: HLSL emitter and DXC helper (second part of step 3 of the plan). Both are internal (`src/`), and
+  the public header `include/brr/brr.h` is unchanged (see "From a program to a host shader" in
+  [docs/building.md](docs/building.md)):
   - the emitter, `brr_hlsl_emit` (`src/hlsl.c`), writes a decoded program as HLSL 2021 text (HLSL is Direct3D's shader
     language). The text holds the resource numbers that SDL3 sets for both graphics APIs, so one text compiles to
     DXIL, the form Direct3D 12 takes, and to SPIR-V, the form Vulkan takes;
@@ -248,11 +247,40 @@
   - CMake always builds `brr_shader_compiler`, even with `BRR_BUILD_TESTS=OFF`. A port shipping the renderer must ship
     both `brr_shader_compiler` (`.exe` on Windows) and `dxcompiler.dll` (`libdxcompiler.so` off Windows) beside its
     executable; both are loaded from that folder and nowhere else. On Windows with tests enabled, CMake downloads DXC
-    `v1.10.2611` (pinned by URL and SHA-256) and copies `dxcompiler.dll` beside `brr_hlsl_test` and
-    `brr_shader_compiler`;
+    `v1.10.2611` (pinned by URL and SHA-256) and copies `dxcompiler.dll` beside `brr_shader_compiler`;
   - tests: the `hlsl` test (`brr_hlsl_test`, Windows only, needs a GPU) draws programs through the emitter, DXC and
     SDL3 and compares pixels with values worked out by hand, or measured on a real RSX (RPCS3 issue #19778). It also
     checks each `brr_hlsl_policy` field set both ways, the limits and refusals, compiles random programs to DXIL and
     SPIR-V, and tests the helper (time limit, DXC crash, DXC error text, recovery after each, open-file handle
     inheritance, a crash while other concurrently started processes remain alive, and the helper exiting when the
     running program ends mid-compile).
+- Drawing (third part of step 3 of the plan). The renderer draws with the game's own vertex and fragment programs,
+  through the decoders, the emitter and the DXC helper of the two entries above. The public header `include/brr/brr.h`
+  is unchanged. "Drawing" in [docs/building.md](docs/building.md) has the details, the limits and the messages:
+  - a draw happens at the end of its `VERTEX_BEGIN_END`, or earlier when a method changes the vertex base offset, the
+    base index, an array's offset or a vertex program constant between two of its batches;
+  - vertices come from arrays, indexed arrays, inline arrays or immediate vertices, with base offset, base index,
+    frequency dividers and the restart index. The CPU converts them to 32-bit floats, and turns every primitive into a
+    list of points, lines or triangles (`src/vertex.c`);
+  - the bytes of vertices, indices and fragment programs are read as the RSX sees them, through tiles and with what the
+    GPU drew there. While a capture is being recorded, every draw writes them into it;
+  - the draw registers become SDL3's state (`src/state.c`): viewport, clip and depth range, depth and stencil tests,
+    blending, colour masks, culling and depth offset. Draws go to up to four colour targets and a depth target, which
+    follow the same memory rules as for clears. Draws to the two wide float formats work, although clears of them are
+    still skipped;
+  - `WINDOW_OFFSET` moves where the surfaces of clears and draws start in memory;
+  - shaders and pipelines are made at their first use and kept in memory (`src/pipeline.c`): up to 4096 pipelines and
+    128 MiB of programs. The game waits while a new program is compiled. When a shader can't be made, the draws that
+    need it are skipped, with one message for each program and key. Without `brr_shader_compiler` and `dxcompiler.dll`,
+    every draw is skipped, with one message; clears and flips still work;
+  - the renderer waits for the GPU when draws and loads have submitted much more than it has finished, so they can't use
+    up GPU memory;
+  - known limits: textures read as white. Draws to `B8`, `G8B8` and 24-bit float depth surfaces are skipped, and so is
+    every draw on a GPU that accepts neither DXIL nor SPIR-V, such as Metal. Alpha test, point size, user clip planes,
+    logic ops and other draw state have no effect yet. "Not implemented yet" in [docs/building.md](docs/building.md) has
+    the full list;
+  - drawing is slow without ps3recomp's page-write watch (`PS3RECOMP_VM_WRITE_WATCH=1`), because every draw then reads
+    and hashes the memory of each of its targets;
+  - tests: `draw` (`brr_draw_test`, Windows only, needs a GPU) draws through the hooks and compares pictures with ones
+    worked out in the test. `draw_state` (`brr_draw_state_test`, no GPU) checks vertex formats, primitives and draw
+    registers. The golden scene `draw` (Windows only) replays a capture with two draws.

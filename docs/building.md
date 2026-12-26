@@ -16,12 +16,13 @@ renderer through a callback table (`rsx_raw_hooks`).
     (public domain or MIT), fetched only when `BRR_BUILD_TESTS` is `ON` (the default) for PNG reading and writing.
   - **DXC**, Microsoft's DirectX Shader Compiler: the archive `dxc_2026_11_26.zip` of release `v1.10.2611`
     (`https://github.com/microsoft/DirectXShaderCompiler`), pinned by its SHA-256. CMake fetches it only on Windows
-    and only when `BRR_BUILD_TESTS` is `ON`, because only the `hlsl` test uses it. The build copies its
-    `dxcompiler.dll` (the x64 or arm64 one, to match the compiler's target) beside `brr_hlsl_test` and
-    `brr_shader_compiler`.
+    and only when `BRR_BUILD_TESTS` is `ON`, for the tests that draw with shader programs. The build copies its
+    `dxcompiler.dll` (the x64 or arm64 one, to match the compiler's target) beside `brr_shader_compiler`, in the
+    folder that the tests run from.
 
-You don't have to install a shader compiler: the renderer's own shaders are committed, already compiled, in
-`src/shaders/shaders.h` (see "Rebuilding the renderer's shaders").
+You don't have to install a shader compiler to build: the renderer's own shaders are committed, already compiled, in
+`src/shaders/shaders.h` (see "Rebuilding the renderer's shaders"). Drawing with a game's shader programs needs DXC at
+run time (see "From a program to a host shader").
 
 The build is tested on Windows with Visual Studio (MSVC) and with `clang-cl` + Ninja.
 
@@ -37,8 +38,8 @@ ctest --test-dir build -C Release
 
 For single-configuration generators such as Ninja, pass `-DCMAKE_BUILD_TYPE=Release` at configure time and omit
 `--config Release` and `-C Release`. Executables (`brr_shader_compiler`, `brr_replay`, `brr_scenes`, `brr_memory_test`,
-`brr_program_test` and, on Windows, `brr_hlsl_test`) are written to `build/Release/` on multi-configuration generators
-and to `build/` on single-configuration generators.
+`brr_program_test`, `brr_draw_state_test` and, on Windows, `brr_hlsl_test` and `brr_draw_test`) are written to
+`build/Release/` on multi-configuration generators and to `build/` on single-configuration generators.
 
 To build only the renderer library (`baiser_rsx` and `brr_rsx_dispatch`) and its shader compiler helper
 (`brr_shader_compiler`) without `brr_replay`, `brr_scenes` or the tests, pass `-DBRR_BUILD_TESTS=OFF`. CMake always
@@ -63,13 +64,15 @@ $env:SDL_GPU_DRIVER = "direct3d12"; ctest --test-dir build -C Release
 $env:SDL_GPU_DRIVER = "vulkan"; ctest --test-dir build -C Release
 ```
 
-On Windows the standalone suite has twenty-three tests. Elsewhere it has twenty-two, because the `hlsl` test is not
-built. In an MSVC Release build, all twenty-three pass on `direct3d12` and on `vulkan`. A `clang-cl` build with
-`ps3recomp` (below) runs twenty-five tests (the twenty-three standalone tests and two `ps3recomp` tests), and all pass.
-The program tests (`brr_program_test`), the HLSL emitter, the DXC helper and `brr_hlsl_test` also build with no
-warnings under `clang-cl /W4`. `brr_program_test` runs with no errors under clang's AddressSanitizer and
-UndefinedBehaviorSanitizer. So does a separate check, not in the repository, that puts random programs through the
-decoders and the HLSL emitter.
+On Windows the standalone suite has twenty-six tests. Elsewhere it has twenty-three, because `hlsl`, `draw` and
+`scene_draw` need DXC, which CMake fetches on Windows only. In an MSVC Release build, all twenty-six pass on
+`direct3d12` and on `vulkan`. A `clang-cl` build with `ps3recomp` (below) runs twenty-eight tests (the twenty-six
+standalone tests and two `ps3recomp` tests), and all pass on both drivers. Both are x64 builds and give no
+warnings; this repository's own code is built with `/W4`. Draws have been tested on one GPU, and not on Linux, macOS or
+ARM64, nor with Vulkan's validation layers.
+
+`brr_program_test` runs with no errors under clang's AddressSanitizer and UndefinedBehaviorSanitizer. So does a
+separate check, not in the repository, that puts random programs through the decoders and the HLSL emitter.
 
 ### What the tests check
 
@@ -115,9 +118,9 @@ Key terms used in the tests:
   fragment program carries all its constants this way, inside its own microcode.
 - "Shader programs" (below) defines the terms for the decoded programs: the intermediate form, policy fields,
   ambiguity bits and program identity. "From a program to a host shader" there defines the terms for the shaders made
-  from them: HLSL, the emitter, DXC, DXIL, SPIR-V and the key.
+  from them: HLSL, the emitter, DXC, DXIL, SPIR-V and the key. "Drawing" (below) defines the terms for draws.
 
-On Windows, the standalone test suite runs twenty-three CTest cases (each `scene_*` test writes its rendered PNG to
+The standalone test suite runs these CTest cases (each `scene_*` test writes its rendered PNG to
 `<build>/scenes/<name>.png`, and writes `<build>/scenes/<name>.diff.png` on a pixel mismatch):
 
 - **`make_scenes`**: runs `brr_scenes` into `<build>/scenes`, generating the synthetic `.brrc` captures,
@@ -148,6 +151,9 @@ On Windows, the standalone test suite runs twenty-three CTest cases (each `scene
 - **`scene_tile_after_draw`**: a linear `64x80` target cleared red, followed by a `BRR_REC_TILE` binding a tile over
   it, guest memory filled with green, and a blue clear over part of the target. Checks that `brr_replay` applies the
   tile at its record (flushing the red target before the green memory record lands) rather than at the next method.
+- **`scene_draw`** (Windows only): two rectangles over a `1280x720` clear, drawn through the vertex and fragment program
+  decoders, the emitter and DXC. The first comes from vertex arrays and 16-bit indices in guest memory, the second from
+  an `INLINE_ARRAY` stream. The viewport has y up, as games set it.
 - **`memory`**: runs `brr_memory_test` (`tests/memory.c`). The test keeps guest memory in its own process, so it
   needs no capture and no `ps3recomp`. It checks that:
   - each of the 11 formats with clears (see "Colour formats") is written back at a label in its guest-memory
@@ -274,13 +280,35 @@ On Windows, the standalone test suite runs twenty-three CTest cases (each `scene
   - the emitter must refuse an input that does not exist, an op of unknown meaning, a `BRK` (break) outside a loop, a
     jump through the address register, 1633 instructions, and 769 inline constants;
   - the four `cgcomp` programs above and 120 short random programs (60 of each stage) must compile to both DXIL and
-    SPIR-V. Every add and multiply in the SPIR-V must carry the mark that forbids a driver to fuse it with another;
+    SPIR-V. Every add and multiply in the SPIR-V must carry the mark that forbids a driver to fuse it with another,
+    and the SPIR-V of a vertex program must set the size of points;
   - a chain of 1632 instructions, each using the result of the one before, must compile to both forms without
     overflowing the stack. This check runs only on a driver that takes DXIL;
   - the shader compiler helper (`brr_shader_compiler`): a slow compile stopped at its time limit, a crash inside DXC,
     DXC's own error text, a compile after each of these, a file that was open when the helper started (which must still
     be deletable), a crash while other concurrently started processes remain alive, and the helper ending when the
     running program ends in the middle of a compile.
+- **`draw`** (Windows only): runs `brr_draw_test` (`tests/draw.c`), which draws through the renderer's hooks (see
+  "Drawing"). It keeps guest memory in its own process, so it needs no capture. It needs a GPU, and
+  `brr_shader_compiler` and `dxcompiler.dll` beside it. The programs mostly copy their inputs, and the test works out
+  every expected picture from the draw's own numbers. It checks:
+  - the same rectangle from six primitives and five sources of vertices, the restart index, points and lines;
+  - which elements a draw reads: gaps between ranges, offsets, base indices, numbers that wrap and frequency dividers;
+  - vertices in tiled main memory, and in a surface that the GPU drew and that was not written back;
+  - vertex program constants and inline constants that change between draws;
+  - vertex program constants, the vertex base offset, the base index and the arrays' offsets that change between the
+    batches of one draw;
+  - depth and its range, the depth offset on `Z24S8` and `Z16`, stencil, blending, colour masks, culling, the scissor,
+    clip and viewport, and window positions;
+  - four targets at once, surface B alone, swizzled and antialiased targets, float targets, and `WINDOW_OFFSET`;
+  - back colours, fog and texture coordinates;
+  - more programs and more pipelines than the caches keep, more vertices than one block holds, more vertex memory than
+    may wait for the GPU, and more samplers than fit in SDL's heap;
+  - draws that can't be done, which must leave the picture as it was, and textures, which must read as white;
+  - a capture, which must hold the vertices, the indices and the fragment program that a draw reads.
+- **`draw_state`**: runs `brr_draw_state_test` (`tests/draw_state.c`), which needs no GPU. It compares the parts of a
+  draw that run on the CPU alone with values worked out by hand: each vertex format, each primitive as a list, the
+  viewport and clip rectangle, and the draw registers as SDL3's state.
 - **`ucode_dump`**, **`ucode_far`**, **`ucode_noend`**, **`ucode_start`** and **`ucode_target`**: run `brr_replay`
   with `BRR_SHADER_DUMP=1` (see "Shader programs") on captures written by `tests/scenes.c`, and check its `stderr`:
   - `ucode_dump`: a draw with a vertex program at slot 10 (a real-RSX `RCP` word, then `END`) and a fragment program
@@ -289,12 +317,12 @@ On Windows, the standalone test suite runs twenty-three CTest cases (each `scene
   - `ucode_far`: a fragment program 16 bytes before the end of local memory, with no guest memory recorded there, must
     give `"reaches unmapped guest memory"`;
   - `ucode_noend`: a fragment program of 8193 slots with no `END`, one more than the limit, must give
-    `"fragment program not dumped: ... no END within"`;
+    `"fragment program is not decoded: ... no END within"`;
   - `ucode_start`: a `VP_START_FROM_ID` past the 544-slot store must give
-    `"vertex program not dumped: ... past slot 543"`;
+    `"vertex program is not decoded: ... past slot 543"`;
   - `ucode_target`: a vertex program that branches to slot 700, and a fragment program whose `IF` ends at an offset
     that is not on a slot boundary, must each give
-    `"... program not dumped: a branch or block target lies outside the program"`.
+    `"... program is not decoded: a branch or block target lies outside the program"`.
 
 ## Synthetic scenes and golden images
 
@@ -389,10 +417,13 @@ main) up to the furthest recorded byte (unrecorded bytes below it read as 0), so
 records and bytes written by the renderer share the same buffer. `brr_replay` refuses records with an unknown location
 or past RSX memory (256 MB for local memory, 512 MB of IO space for main memory).
 
-Before a clear into a render target, or a flip that shows one, the renderer checks the target's guest memory for
-writes by something else (see "The page-write watch"). Each check that reads memory reads the target's whole memory,
+Every draw records the guest memory that it reads (its vertices, indices and fragment program), even when the bytes are
+the same as at the draw before.
+
+Before a clear or a draw into a render target, or a flip that shows one, the renderer checks the target's guest memory
+for writes by something else (see "The page-write watch"). Each check that reads memory reads the target's whole memory,
 and a capture records all of it: about 3.7 MB for one `1280x720` `A8R8G8B8` target. Without `ps3recomp`'s page-write
-watch, every check reads memory, so these captures grow by that much at every check.
+watch, every check reads memory, so these captures grow by that much for each target of every draw.
 
 To record a capture when running `ps3recomp_host` or a game port linked with `baiser_rsx_ps3recomp`, set the
 `BRR_CAPTURE` environment variable to the output path before starting the program (for example,
@@ -476,9 +507,9 @@ SDL3.
 
 ### The page-write watch
 
-Before a clear into a render target, or a flip that shows one, the renderer checks whether something else (such as
-the game's PPU code or an SPU) wrote the target's guest memory since the renderer last looked. It then loads the rows
-that changed into the target. `ps3recomp`'s page-write watch (`runtime/memory/vm_watch.h`) can make that check
+Before a clear or a draw into a render target, or a flip that shows one, the renderer checks whether something else
+(such as the game's PPU code or an SPU) wrote the target's guest memory since the renderer last looked. It then loads
+the rows that changed into the target. `ps3recomp`'s page-write watch (`runtime/memory/vm_watch.h`) can make that check
 cheap. The watch is off unless the environment variable `PS3RECOMP_VM_WRITE_WATCH` is set to `1` before the program
 starts.
 
@@ -489,12 +520,16 @@ starts.
   from the last look. The result is the same, but each check costs a read of the whole target, and a capture records
   all of that memory at each check (see "Recording and inspecting capture files").
 
-## Current status (step 1, the first five parts of step 2 and the first two parts of step 3)
+Drawing needs the watch for speed, because every draw checks each of its targets. With the watch off, one check of a
+`1280x720` target takes about 0.5 ms, so a thousand draws into such a target take about half a second for the checks
+alone.
+
+## Current status (step 1, the first five parts of step 2 and the first three parts of step 3)
 
 Step 1 ("Skeleton" in [docs/plan.md](plan.md)), the first five parts of step 2 ("Render targets and memory": colour
 targets, depth and stencil targets, swizzled render targets, `NV0039` copies and subchannel bindings, then tiled main
-memory) and the first two parts of step 3 ("Shaders": the program decoders, then the HLSL emitter and the DXC helper)
-implement the following.
+memory) and the first three parts of step 3 ("Shaders": the program decoders, the HLSL emitter and the DXC helper, then
+drawing) implement the following.
 
 - FIFO subchannel tracking via `SET_OBJECT` (method 0) across all eight subchannels, starting from the default
   bindings of `libgcm` (the PS3's low-level RSX graphics library; see "Subchannel bindings and NV0039 copies").
@@ -506,18 +541,21 @@ implement the following.
   rectangle and the surface clip (and, for a swizzled surface, its size).
 - Depth and stencil clears (bit 0 and bit 1 of `CLEAR_SURFACE`'s argument, together or alone) into the zeta
   surface, over the same area as colour clears (see "Depth formats").
-- Up to four colour targets per clear (multiple render targets, MRT).
+- Draws with the game's own vertex and fragment programs: every primitive and every source of vertices except indices
+  sent through the command stream, with depth, stencil, blending, culling, depth offset and colour masks. Textures read
+  as white for now (see "Drawing" and "Not implemented yet").
+- Up to four colour targets per clear or draw (multiple render targets, MRT).
 - Antialiased linear surfaces held at sample resolution, with pixel-space scissor coordinates scaled to sample
   resolution.
 - Up to 64 render targets in all, colour and depth, linear, swizzled or tiled, each up to `8192x8192`, each held in an
   SDL3 texture format chosen for its RSX format (see "Colour formats", "Depth formats", "Swizzled surfaces" and "Tiled
-  main memory"). Only a clear creates a target.
+  main memory"). Clears and draws create targets.
 - Flips and present for up to 8 display buffers, each up to `4096x4096` (see "Display buffers").
-- Decoders for the game's vertex and fragment programs, with a disassembler. They run only for the `BRR_SHADER_DUMP`
-  debug dump and in the tests; no draw uses them yet (see "Shader programs").
+- Decoders for the game's vertex and fragment programs, with a disassembler. Every draw runs both decoders (see "Shader
+  programs").
 - An emitter that writes a decoded program as HLSL (Direct3D's shader language), and a helper program
   (`brr_shader_compiler`) that runs DXC to compile the HLSL for Direct3D 12 or Vulkan with a per-compile time limit.
-  Only the `hlsl` test uses them; nothing in the renderer calls them yet (see "From a program to a host shader").
+  Draws use both the first time a program needs a shader (see "From a program to a host shader").
 
 ### Render targets and guest memory
 
@@ -525,17 +563,20 @@ A target is identified by its location (local or main memory) and its offset. Th
 depth targets alike, except where a rule says otherwise.
 
 - **Loading.** A new target is loaded from its guest memory, or cleared to 0 where that memory is not mapped.
-- **Checks.** Before a clear into a target, or a flip that shows it straight from the GPU, the renderer reloads the
-  rows that something else wrote since it last looked (see "The page-write watch").
+- **Checks.** Before a clear or a draw into a target, or a flip that shows it straight from the GPU, the renderer
+  reloads the rows that something else wrote since it last looked (see "The page-write watch").
 - **Drawn pixels.** For each row of a target, the renderer keeps the span of pixels, from the leftmost to the
-  rightmost, that the GPU drew and guest memory doesn't have yet. Write-back copies only those spans.
+  rightmost, that the GPU drew and guest memory doesn't have yet. Write-back copies only those spans. A draw counts the
+  whole rectangle that it may touch as drawn (see "Viewport, clip and depth range"), not only the pixels that its
+  shapes cover.
 - **Labels and reports.** The `sync` hook runs before each label, report, notify or reference write, and before each
   GCM user command: the points the game can order against GPU output. At each `sync`, the renderer writes back
   every target in main memory and every local target of at most 4096 pixels (samples, for an antialiased target).
   It then waits until the GPU has finished all submitted work. The walker makes the write after the hook returns.
 - **Walker reads.** Before a walker CPU copy reads guest memory (the `guest_read` hook), the renderer writes back the
   targets over that memory. Larger local targets are written back only here, before an `NV0039` copy (see "Subchannel
-  bindings and NV0039 copies"), or when a flip or another surface needs their memory.
+  bindings and NV0039 copies"), when a flip or another surface needs their memory, or before a draw reads vertices,
+  indices or a fragment program from it.
 - **Walker writes.** After a walker CPU copy writes guest memory (the `guest_wrote` hook), the targets over that
   memory take the written pixels. In a row where the GPU drew something, a target takes only the written pixels. In
   a row where it drew nothing, it takes the whole row from guest memory. After 64 uploads for one write, the rest of
@@ -543,22 +584,29 @@ depth targets alike, except where a rule says otherwise.
 - **SPU writes.** The `guest_wrote_ea` hook only records SPU writes in a capture. The next check of a target over
   that memory finds them; `ps3recomp`'s page-write watch sees SPU DMA writes too, so with the watch on that check
   is not skipped.
-- **Other surfaces over a target.** When a clear names a surface at a target's offset with another format, pitch or
-  layout (linear versus swizzled), or a swizzled surface of another size, or a surface that overlaps another target's
-  memory, the renderer writes those targets back and drops them. The new surface is then loaded from guest memory, so
-  it sees what the GPU drew into the old targets.
-- **Growing.** When a clear names a wider or taller linear surface at a target's offset with the same format and
-  pitch, the target grows. It keeps what the GPU drew, and the new part is loaded from guest memory. A linear depth
+- **Other surfaces over a target.** When a clear or a draw names a surface at a target's offset with another format,
+  pitch or layout (linear versus swizzled), or a swizzled surface of another size, or a surface that overlaps another
+  target's memory, the renderer writes those targets back and drops them. The new surface is then loaded from guest
+  memory, so it sees what the GPU drew into the old targets.
+- **Growing.** When a clear or a draw names a wider or taller linear surface at a target's offset with the same format
+  and pitch, the target grows. It keeps what the GPU drew, and the new part is loaded from guest memory. A linear depth
   target can't grow that way, because SDL3 on Direct3D 12 can't copy part of one depth texture into another. Instead,
   the renderer writes it back, drops it, and makes a new one from guest memory, at the larger width and the larger
   height of the old and new sizes. A swizzled target never grows: its Morton layout depends on its width and height,
-  so a clear at another size writes the old target back and drops it, as above.
-- **GPU memory.** SDL3 frees a released texture or transfer buffer only when the command buffer that uses it
-  finishes. The renderer releases them often: each load from guest memory creates a transfer buffer (and, for a
-  depth target, two textures) and releases them at once, write-back releases the textures it packs depth into, and
-  a target that is dropped or grows releases its old texture. The renderer adds up these bytes for the open command
-  buffer and submits it once they pass 256 MB (`BRR_CMD_BUDGET` in `src/brr.c`), so a long run of loads, or of
-  targets made and dropped, can't use up GPU memory.
+  so a surface of another size writes the old target back and drops it, as above.
+- **`WINDOW_OFFSET`** (`0x02B8`, x in bits 0-15 and y in bits 16-31) moves where the surfaces of clears and draws
+  start in memory. The renderer adds y rows and x pixels to the offset of each colour surface and of the depth surface.
+  It counts in pixels, so on an antialiased surface each step covers a whole pixel's samples (see "Open questions" in
+  [docs/plan.md](plan.md)). The rule comes from RPCS3 (`RSXGraphEngine.cpp`), which found a game that declares its
+  surfaces with this register alone.
+- **GPU memory.** The renderer records GPU work into an SDL3 **command buffer** and submits it as one batch. SDL3 frees
+  a released texture or transfer buffer only when the command buffer that uses it finishes. The renderer releases them
+  often: each load from guest memory creates a transfer buffer (and, for a depth target, two textures) and releases them
+  at once, write-back releases the textures it packs depth into, and a target that is dropped or grows releases its old
+  texture. Draws add their vertices, indices and uniform data. The renderer adds up these bytes for the open command
+  buffer and submits it once they pass 256 MB (`BRR_CMD_BUDGET` in `src/brr.c`). It also counts the bytes of submitted
+  command buffers in lots: a lot ends when it passes 256 MB, and the renderer then waits until the GPU has finished the
+  lot before it. At most two lots are therefore in flight, and a long run of loads or draws can't use up GPU memory.
 
 Known limits:
 
@@ -567,6 +615,11 @@ Known limits:
   comes first, it copies only the drawn span, and the next check loads the row with both.
 - When one walker write needs more than 64 uploads, the last rectangle can also overwrite pixels the GPU drew that
   the write did not touch.
+- The unused bits of an X format (such as `X8R8G8B8`) are set only in guest memory. The target itself keeps the alpha
+  that the draws wrote until its rows are loaded from guest memory again. A blend that uses the destination's alpha can
+  therefore differ.
+- There are at most 64 targets (`BRR_MAX_TARGETS`). A target goes only when another one overlaps it or a tile over it
+  changes. Clears and draws to a 65th place are skipped with a one-time warning.
 
 ### Display buffers
 
@@ -604,8 +657,11 @@ create the target.
 | `A8B8G8R8` | 16 | 4 | `R8G8B8A8_UNORM` | Yes |
 
 A clear writes the bits of `COLOR_CLEAR_VALUE` as one pixel of the surface's format: the low 16 bits for a 16-bit
-format, the low 8 bits for `B8`, and all 32 bits for a 32-bit format (as a 32-bit float for `F_X32`). Since only a
-clear creates a target, no target of the two float formats exists yet.
+format, the low 8 bits for `B8`, and all 32 bits for a 32-bit format (as a 32-bit float for `F_X32`).
+
+Draws can write every format in the table except `B8`. The RSX writes the blue output to a `B8` surface, but the
+target's texture holds one red channel, so the renderer skips these draws. A target of one of the two wide float formats
+(`F_W16Z16Y16X16` and `F_W32Z32Y32X32`) can only come from a draw, because clears of them are skipped.
 
 ### Depth formats
 
@@ -634,8 +690,8 @@ A depth target holds a guest word's stencil byte as its stencil, and the word's 
   exponent and 16 mantissa bits) as the float whose bits are `(d << 5) + 0x00800000`. E8M16 reaches values above 1
   and infinity, but the host keeps depth only in the range 0 to 1, so the target can't hold the value itself. The
   floats it holds instead keep the guest values' order, are never denormal (a GPU may flush a denormal to 0), and
-  are all below 2^-62. All 2^24 values therefore come back exact, including infinity. Draws (step 3) will have to
-  write depth in this form.
+  are all below 2^-62. All 2^24 values therefore come back exact, including infinity. Draws can't write depth in this
+  form yet, so the renderer skips a draw that tests depth or stencil on such a surface.
 
 A clear writes the bits of `ZSTENCIL_CLEAR_VALUE` as they are: the low 16 bits for `Z16`, and for `Z24S8` bits 31-8
 as depth and bits 7-0 as stencil. This holds for the float formats too. A clear of only the depth or only the
@@ -659,19 +715,17 @@ renderer's shaders"):
   textures and packs them into guest words on the CPU.
 
 The shaders are built only as DXIL (Direct3D 12) and SPIR-V (Vulkan). On a GPU backend that accepts neither, such
-as Metal, the first depth or stencil clear prints
-`[brr] depth targets need DXIL or SPIR-V shaders; depth and stencil clears are skipped` on `stderr`. From then on,
-the renderer skips the depth and stencil part of every clear; the colour part still runs.
+as Metal, the first depth or stencil clear, or the first draw, prints this on `stderr`:
+`[brr] this GPU driver takes neither DXIL nor SPIR-V; draws and depth and stencil clears are skipped`.
+The colour part of a clear still runs.
 
 Known limits of depth targets:
 
-- In this step, the GPU writes depth only for clears and loads, and nothing on the GPU reads depth; draws come in
-  step 3.
-- Write-back sends back, in each row, the span from the first to the last pixel that clears drew. A `Z16` clear
-  replaces whole pixels, so a `Z16` value loaded from guest memory goes back only where it lies inside such a span
-  without being cleared: between two clears in one row, or where a walker CPU copy wrote into a cleared row. The
-  `memory` test checks the first case for every 16-bit value. In a `Z24S8` target, a clear of only the depth or
-  only the stencil writes the other half back as it was loaded; the `memory` test checks that path too.
+- Write-back sends back, in each row, the span from the first to the last pixel that clears and draws covered. A `Z16`
+  value loaded from guest memory goes back where it lies inside such a span without being replaced: between two clears
+  in one row, where a walker CPU copy wrote into a cleared row, or in a part of a draw's rectangle where the draw wrote
+  no depth. The `memory` test checks the first case for every 16-bit value. In a `Z24S8` target, a clear of only the
+  depth or only the stencil writes the other half back as it was loaded; the `memory` test checks that path too.
 - Unorm depth comes back exact only if the GPU converts between float and unorm exactly for these values: from
   float to unorm when a draw writes depth into a `D16_UNORM` or `D24_UNORM_S8_UINT` target, and back when
   write-back reads it. On the one GPU tested, with Direct3D 12 and with Vulkan, a one-off run (not in the
@@ -679,8 +733,10 @@ Known limits of depth targets:
   test checks 65536 of these `Z24S8` values, and every `Z16` value. The software devices WARP and lavapipe (see
   "CI without a GPU" in [docs/plan.md](plan.md)) have not run the `memory` test yet; the first CI runs on them are
   to check it.
-- How a depth value that falls between two guest values is rounded matters only once draws write depth (step 3).
-  See the open question on 24-bit float depth in [docs/plan.md](plan.md).
+- A draw's depth can fall between two guest values. In a `D16_UNORM` or `D24_UNORM_S8_UINT` target, the GPU rounds it
+  when it writes it. A target held as 32-bit float keeps the unrounded value, so later depth tests compare with that
+  value, and write-back rounds it to the nearest guest value (`src/shaders/pack.frag.hlsl`). How the RSX rounds 24-bit
+  float depth is an open question in [docs/plan.md](plan.md).
 
 ### Swizzled surfaces
 
@@ -688,7 +744,7 @@ Unlike a linear surface stored row by row with a pitch between rows, a **swizzle
 contiguous block in 2D **Morton order** (Z-order) so nearby 2D pixels sit close together in memory.
 
 In RSX registers, a swizzled surface is `SURFACE_FORMAT` (`0x0208`) type 2 (bits 8-11). Its width and height are
-`2^lw` and `2^lh`, where `lw` is bits 16-23 and `lh` is bits 24-31 of `SURFACE_FORMAT`. Clears clip to the
+`2^lw` and `2^lh`, where `lw` is bits 16-23 and `lh` is bits 24-31 of `SURFACE_FORMAT`. Clears and draws clip to the
 intersection of the scissor rectangle, the surface clip and that `2^lw` x `2^lh` size. The renderer ignores surface
 pitches, so guest memory holds one packed block of `width * height * bytes per pixel` bytes. Each pixel's index in the
 block interleaves the bits of its `(x, y)` coordinates from the lowest bit up (an `x` bit, then a `y` bit) while both
@@ -714,17 +770,18 @@ tracking work just as for linear targets:
   block once per write, at the first rectangle that lands in the target. A capture therefore records the block once,
   and a strided write whose bounding span overlaps the target but whose individual row runs all miss it reads nothing.
 - **Aliasing and flips.** Because the Morton layout depends on the width and height, a swizzled target never grows: a
-  clear at the same offset with another swizzled size, or switching between linear and swizzled, writes the old target
+  surface at the same offset with another swizzled size, or switching between linear and swizzled, writes the old target
   back and drops it. A flip of a display buffer over a swizzled target writes the target back and reads guest memory
   row by row (see "Display buffers").
 
 Known limits of swizzled surfaces:
 
-- Antialiased swizzled surfaces and swizzled surfaces larger than `8192x8192` (`lw` or `lh` above 13) are not
-  implemented; clears of them are skipped whole, depth and stencil included.
-- Swizzled surfaces of formats wider than 4 bytes (`F_W16Z16Y16X16` and `F_W32Z32Y32X32`, which also have no clears
-  yet) are not implemented, because the 4-byte swizzle unit for wide texels (see "Hardware facts" in
-  [docs/plan.md](plan.md)) is not coded yet.
+- Antialiased swizzled surfaces, swizzled surfaces larger than `8192x8192` (`lw` or `lh` above 13) and swizzled
+  surfaces moved by `WINDOW_OFFSET` are not implemented; clears of them and draws to them are skipped whole, depth and
+  stencil included.
+- Swizzled surfaces of formats wider than 4 bytes (`F_W16Z16Y16X16` and `F_W32Z32Y32X32`, which also have no clears yet)
+  are not implemented, and draws to them are skipped, because the 4-byte swizzle unit for wide texels (see "Hardware
+  facts" in [docs/plan.md](plan.md)) is not coded yet.
 - The `2^lw` x `2^lh` size from `SURFACE_FORMAT` sets the Morton layout and bounds the surface. No source settles what
   the RSX does when the surface clip is smaller than that size, which changes where pixels land in guest memory: RPCS3
   takes the clip as the size, while Mesa's nv30 driver sets both to the same power of two (see "Open questions" in
@@ -862,9 +919,9 @@ The RSX runs two kinds of shader program, both written in its own microcode of 1
 
 The renderer decodes both kinds into one **intermediate form** (`src/program.h`): a list of instructions in which
 every encoding detail is already worked out, so that code reading it never looks at raw bits. The HLSL emitter reads
-this form (see "From a program to a host shader"). Later parts of step 3 are to read it too: the interpreter shader
-(one generic shader that runs any program until its compiled shader is ready) and the disk cache. The renderer draws
-nothing with the form yet. Today the decoders run only for the `BRR_SHADER_DUMP` debug dump (below) and in the tests.
+this form (see "From a program to a host shader"). A later part of step 3 is to read it too: the interpreter shader (one
+generic shader that runs any program until its compiled shader is ready). The renderer decodes both programs at the end
+of every draw, with the default policy (see "Drawing").
 
 - **Vertex programs.** `brr_vp_decode` starts at the slot in `VP_START_FROM_ID`. It decodes only the slots the
   program can reach: it follows jumps and calls and stops at `END`. A program that reaches slot 543 without `END`
@@ -895,13 +952,13 @@ nothing with the form yet. Today the decoders run only for the `BRR_SHADER_DUMP`
   fragment program also records which of the other instruction-boundary rules (`fp_data_slot`'s alternatives) would
   split its bytes into slots differently.
 - **Identity.** Each program gets an **id**: a 64-bit FNV-1a hash of a **canonical stream** (canon), a copy of the
-  program's words in a form that drops what should not tell two programs apart. The stream is kept so that two
-  programs with the same id can be compared exactly; the dump compares ids only. The vertex stream counts slots from
-  the program's lowest reached slot, so the same program loaded at another slot, with its branch targets moved to
-  match, gets the same id. (A program flagged `INDIRECT` is counted from slot 0 instead.) The fragment stream leaves
-  out inline constants, because games patch them, and a constant change must not count as a new program. The policy
-  values are not hashed, but a field that changes which slots belong to a program, or where its branches go, changes
-  the stream and so the id.
+  program's words in a form that drops what should not tell two programs apart. The stream is kept so that two programs
+  with the same id can be compared exactly. The shader cache does that; the dump compares ids only. The vertex stream
+  counts slots from the program's lowest reached slot, so the same program loaded at another slot, with its branch
+  targets moved to match, gets the same id. (A program flagged `INDIRECT` is counted from slot 0 instead.) The fragment
+  stream leaves out inline constants, because games patch them, and a constant change must not count as a new program.
+  The policy values are not hashed, but a field that changes which slots belong to a program, or where its branches go,
+  changes the stream and so the id.
 - **Text.** `brr_prog_text` (`src/program_text.c`) writes a program as assembler-like text (`BRR_TEXT_ASM`) or field
   by field (`BRR_TEXT_FIELDS`). The field-by-field form keeps every bit, so a parser can rebuild each slot's words
   from it. Both forms write at most the buffer size they are given and return the full length, as `snprintf` does.
@@ -913,8 +970,8 @@ nothing with the form yet. Today the decoders run only for the `BRR_SHADER_DUMP`
 
 #### From a program to a host shader
 
-The host GPU can't run RSX microcode. Two pieces of code turn a decoded program into a shader that it can run. Only the
-`hlsl` test calls them so far; nothing in the renderer does.
+The host GPU can't run RSX microcode. Two pieces of code turn a decoded program into a shader that it can run. A draw
+calls them, through `src/pipeline.c`, the first time it needs a shader (see "Shaders and pipelines").
 
 1. The **emitter**, `brr_hlsl_emit` (`src/hlsl.c`), writes the program as text in **HLSL**, Direct3D's shader language.
 2. The **DXC helper** (`src/dxc.c`, `src/dxc_pipe.h` and `brr_shader_compiler` in `src/shader_compiler.c`) runs
@@ -953,6 +1010,8 @@ To emit a shader:
 To draw with an emitted shader:
 
 - **Inputs.** Vertex input `v[n]` arrives as the vertex attribute at location `n`.
+- **Point size.** In SPIR-V, the vertex shader also writes a point size of 1.0, because Vulkan leaves the size of a
+  point undefined without it. Direct3D 12's points are always one pixel.
 - **Uniform buffers.** A **uniform buffer** is a block of values that the CPU sets for each draw and the shader only
   reads. The caller fills them:
 
@@ -965,9 +1024,10 @@ To compile the text with DXC (`src/dxc.h`):
 
 - **Required files.** Both `brr_shader_compiler` (`.exe` on Windows) and `dxcompiler.dll` (`libdxcompiler.so` off
   Windows) must sit beside the running executable. Neither is searched for anywhere else, so a file planted in the
-  working directory or on `PATH` is never run. The build puts both beside the tests on Windows. A port takes
-  `brr_shader_compiler` from the build and `dxcompiler.dll` from DXC's GitHub release or the Vulkan SDK (the Windows
-  SDK's copy cannot produce SPIR-V).
+  working directory or on `PATH` is never run. Without them, the renderer prints
+  `[brr] nothing can be drawn without the shader compiler: ...` once and skips every draw; clears and flips still work.
+  The build puts both beside the tests on Windows. A port takes `brr_shader_compiler` from the build and
+  `dxcompiler.dll` from DXC's GitHub release or the Vulkan SDK (the Windows SDK's copy cannot produce SPIR-V).
 - **Starting the helper.** Call `brr_dxc_open(limit_ms)` to start one `brr_shader_compiler` process with a per-compile
   time limit of `limit_ms` milliseconds (`BRR_DXC_LIMIT_MS` is 30 s, the renderer's limit). Each thread needs its own
   `brr_dxc` handle, and the helper stays alive between compiles until `brr_dxc_close`. Start-up itself has a 30 s limit
@@ -1007,9 +1067,8 @@ On Windows PowerShell:
 $env:BRR_SHADER_DUMP = "1"; brr_replay capture.brrc
 ```
 
-At the start of each draw (a `VERTEX_BEGIN_END` method with a non-zero primitive), the renderer then decodes that
-draw's vertex and fragment programs with the default policy. It prints each program whose id it has not printed
-before to `stderr`, up to 256 programs. For example, the `ucode_dump` test prints:
+At the end of a draw, the renderer prints the draw's vertex and fragment programs to `stderr`. It prints each program id
+once, up to 256 programs. For example, the `ucode_dump` test prints:
 
 ```text
 [brr] vertex program 1946fbf83f506907:
@@ -1052,22 +1111,22 @@ How to read the output:
 
 What else to know about the dump:
 
-- **Refused programs.** A program that does not decode is not printed. The renderer prints a one-time warning for
-  each stage and reason instead, such as `[brr] vertex program not dumped: a vertex program starts past slot 543`.
-  Three more cases each get their own one-time warning: a `SHADER_PROGRAM` whose bits 0-1 name neither local nor main
-  memory, a fragment program that reaches unmapped guest memory, and more than 256 programs. A `SHADER_PROGRAM` of 0
-  means the draw has no fragment program, and prints nothing.
+- **Refused programs.** A program that does not decode is not printed, and its draws are skipped. The renderer prints a
+  one-time warning for each stage and reason instead, with or without the dump. The warning starts with
+  `[brr] a vertex program is not decoded: ` or `[brr] a fragment program is not decoded: `, and the reason follows, such
+  as `a vertex program starts past slot 543`. Two more cases have their own one-time warning: a `SHADER_PROGRAM` whose
+  bits 0-1 name neither local nor main memory, and
+  `[brr] a fragment program reaches unmapped guest memory and is not decoded`. A `SHADER_PROGRAM` of 0 means the draw
+  has no fragment program. Such a draw is skipped with no warning; the dump still prints its vertex program.
+- **More than 256 programs.** The dump says once that it prints no more.
 - **Guest memory.** The renderer does not know a fragment program's length before it decodes it. It reads the
   program in growing windows (256 bytes, then 1 KB, 4 KB, 16 KB, 64 KB and 128 KB, which is 8192 slots) until the
   decoder finds `END`. Where the window lies over a tile in main memory, it is read through the tile, as the RSX sees
   it. Each window is copied once, and that copy is both what is decoded and what a capture records. So
   `brr_replay` of that capture, with the variable set, prints the same programs.
 - **Replay.** `brr_replay` replays each capture twice, so it prints each program once per run, twice in all.
-- **Off by default.** With the variable unset, empty or `0`, the renderer installs no draw callback and reads no
-  guest memory for the dump.
-- **Cost.** With the dump on, the renderer decodes both programs at every draw, not only for new programs. If a
-  capture is recording at the same time, every draw records the fragment program's windows again, so the capture
-  grows quickly. Use the dump for debugging only.
+- **Off by default.** With the variable unset, empty or `0`, the renderer prints no programs.
+- **Cost.** The dump adds only the printing. Every draw decodes both programs, whether the dump is on or not.
 - **Use.** Run a capture through `brr_replay` with the variable set to see which of its programs depend on which
   unsettled rules (the `ambiguous` and `slot rules` lines). Captures from a game contain game data and must not be
   committed to this repository.
@@ -1087,7 +1146,8 @@ Known limits of shader programs:
   "DXC." in [docs/plan.md](plan.md) lists all measured compile times.
 - **The step limit bounds a program, not a draw.** Every emitted program ends, because its jumps and loops stop once
   one vertex or pixel has run 65536 instructions (see "Control flow" in [docs/plan.md](plan.md)). A large draw whose
-  vertices or pixels reach that limit can still take seconds.
+  vertices or pixels reach that limit can still take seconds. The graphics driver may then reset the GPU, and the
+  renderer does not recover from that yet.
 - The HLSL emitter refuses some programs that the decoders accept and the dump prints (see "Refused programs" in "From
   a program to a host shader").
 - **Platform coverage.** CMake fetches DXC and tests with the real `dxcompiler.dll` on Windows only. On Linux, the
@@ -1095,23 +1155,235 @@ Known limits of shader programs:
   tested on Linux with a stand-in library for DXC (time limit, crash, restart, killing the parent mid-compile, and
   eight concurrent threads). macOS has not been tried at all, and off Windows the helper currently looks only for
   `libdxcompiler.so`.
-- The dump skips a fragment program when its read window runs past the end of mapped guest memory, even if the
-  program itself ends before that point.
+- A fragment program is not decoded when its read window runs past the end of mapped guest memory, even if the program
+  itself ends before that point. Its draws are skipped.
+
+### Drawing
+
+A game begins a draw by naming a **primitive** (a kind of shape, such as triangles or a line strip) with
+`VERTEX_BEGIN_END` (`0x1808`). It then names the vertices, and ends the draw with `VERTEX_BEGIN_END` 0. The renderer
+draws at that end, with the values that the registers hold at that moment. Only then does it read vertex arrays,
+indices and the fragment program from guest memory. The code is in four places:
+
+- `src/brr.c`, the section "draws": the steps of a draw, its vertices and its render targets;
+- `src/vertex.c`: the vertex formats, and primitives turned into lists;
+- `src/state.c`: the RSX's draw registers as SDL3's state, and the viewport;
+- `src/pipeline.c`: the caches of shaders and pipelines.
+
+At the end of a draw, the renderer:
+
+1. decodes the vertex and the fragment program (see "Shader programs");
+2. finds or makes the render targets, and loads what something else wrote into their guest memory (see "Render targets
+   and guest memory"). This check runs for each target of every draw, and is slow without ps3recomp's page-write watch
+   (see "The page-write watch");
+3. gets a shader for each program, compiling it at its first use (see "Shaders and pipelines");
+4. reads the vertices and indices, and converts them;
+5. gets the pipeline (see "Where the draw state goes"), and records one render pass with one indexed draw.
+
+When a step can't be done, the renderer skips the draw, which leaves the picture as it was. "Shaders and pipelines",
+"Limits of a draw" and "Not implemented yet" list the cases and say which of them print a message.
+
+**Draws that are cut in two.** A game names its vertices in **batches**: one `DRAW_ARRAYS` (`0x1814`) or
+`DRAW_INDEX_ARRAY` (`0x1824`) method names up to 256 vertices. Between two batches, it may change registers that the
+batches so far still need with their old values: the vertex base offset (`0x1738`), the base index (`0x173C`), an
+array's offset (`0x1680`-`0x16BC`) or a vertex program constant (`0x1F00`-`0x1F7C`). Before such a change, the renderer
+draws the batches that are waiting (`ends_batches` in `src/brr.c`). RPCS3 cuts a draw at the same registers. A write of
+the value that a base or offset register already holds does not cut the draw; a write of a constant always does. A
+strip, a fan or a line loop does not go on across a cut.
+
+#### Vertices and indices
+
+**Sources.** A draw takes its vertices from one source. When a game mixes sources in one draw, only the last one counts:
+
+- **arrays** in guest memory, read in order (`DRAW_ARRAYS`);
+- **indexed arrays**: the same arrays, read in the order that 16-bit or 32-bit indices in guest memory give
+  (`DRAW_INDEX_ARRAY`);
+- an **inline array** (`INLINE_ARRAY`, `0x1818`): the vertices' bytes lie in the command stream itself. In each vertex,
+  the attributes that have a format follow each other in index order. The register file
+  (`third_party/ps3recomp/rsx_dispatch.c`) collects the bytes and hands them over at the end of the draw, so an inline
+  array counts as the last source;
+- **immediate vertices**: the game writes attribute values into registers. Each write that completes attribute 0 makes
+  one vertex of the values that all 16 attributes have at that moment.
+
+**Attributes.** A vertex has up to 16 **attributes**, such as a position or a colour. The renderer reads only those that
+the vertex program uses. An attribute without an array has one value for all vertices, from its registers at `0x1C00`.
+These start as (0, 0, 0, 1).
+
+**Elements.** An array is a row of **elements**, `stride` bytes apart. Element 0 lies at the vertex base offset plus the
+array's offset; that sum wraps at 256 MiB. The number of the element that a vertex reads depends on the draw and on the
+array's **frequency divider** (bits 16-31 of its format register). In this table, `v` is the vertex number that
+`DRAW_ARRAYS` counts, or the index:
+
+| Array | Element |
+|---|---|
+| No divider, `DRAW_ARRAYS` | `v` |
+| No divider, `DRAW_INDEX_ARRAY` | `v` plus the base index, wrapped at 20 bits |
+| Divider `f`, the attribute's bit in `FREQUENCY_DIVIDER_OPERATION` (`0x1FC0`) clear | `v / f`: one element for `f` vertices |
+| Divider `f`, the bit set | `v mod f`: the first `f` elements repeat |
+
+A divider of 0 means no divider, and so does a divider of 1 with the bit clear. A divider of 1 with the bit set gives
+element 0 for the whole draw (see "Open questions" in [docs/plan.md](plan.md)). The base index is not added where there
+is a divider. Dividers have no effect on inline arrays.
+
+**The restart index.** While `RESTART_INDEX_ENABLE` (`0x1DAC`) is on, an index equal to `RESTART_INDEX` (`0x1DB0`) ends
+the primitive, and the next index begins a new one. The indices are compared before the base index is added. A restart
+index over `0xFFFF` never matches 16-bit indices.
+
+**Formats.** The CPU converts each element to four 32-bit floats. An element has 1 to 4 big-endian components.
+Components that it lacks are 0 for x, y and z, and 1 for w:
+
+| Type | Component in guest memory | Value in the shader |
+|---|---|---|
+| 1 | signed 16-bit integer | `(2x + 1) / 65535` |
+| 2 | 32-bit float | unchanged |
+| 3 | 16-bit float | the same value |
+| 4 | byte | `x / 255` |
+| 5 | signed 16-bit integer | `x` |
+| 6 | one 32-bit word for x, y and z, as signed integers of 11, 11 and 10 bits from the low end | x and y: `32n / 32767`; z: `64n / 32767` |
+| 7 | byte | `x`, from 0 to 255 |
+
+The rule for type 1 comes from envytools' hardware tests of two older NVIDIA chips, the NV10 and the NV20, and RPCS3
+uses it for the RSX. An array of type 0 is not read: the renderer says so once, and the attribute keeps one value for
+all vertices (see "Open questions" in [docs/plan.md](plan.md)).
+
+**Primitives.** The renderer turns every primitive into a list of points, lines or triangles. Line loops and line strips
+become lines. Triangle strips, fans, quads, quad strips and polygons become triangles that all keep their winding (the
+direction in which their corners go round). Vertices left over after the last whole primitive are dropped.
+
+**Guest bytes.** The renderer reads vertices, indices and fragment programs as the RSX sees them. If the GPU drew over
+their bytes, the render target is written back first. If a tile covers them, they are read through the tile. The
+renderer copies the bytes once, and that copy is both what it draws with and what a capture records, so a game that
+writes them meanwhile can't make the two differ. Arrays whose bytes overlap or touch, such as those of interleaved
+vertices, are read as one run, from the lowest element that the draw uses to the highest.
+
+**The vertex block.** The converted vertices and 32-bit indices go into one block of GPU memory, at least 4 MiB
+(`BRR_GEOMETRY_BYTES`), which the draws of one SDL3 command buffer share. The block is uploaded in a command buffer of
+its own, submitted just before theirs. When a draw doesn't fit, the renderer submits what it has and starts a new block.
+When a block can't be made, the draw is skipped, and the renderer prints `[brr] vertex memory: <reason>` each time.
+
+The block is one buffer with both of SDL3's usages `VERTEX` and `INDEX`. `SDL_gpu.h` calls that combination invalid, but
+SDL 3.4.22 accepts it. A newer SDL that refuses it needs a second buffer (`geometry` in `src/brr.c`).
+
+#### Where the draw state goes
+
+A **pipeline** is SDL3's fixed bundle of two shaders and most of the draw state. Changing anything in it takes another
+pipeline. The rest is set for each draw: as **dynamic state**, which SDL3 sets on the render pass, or in uniform
+buffers.
+
+| Where | What | Registers |
+|---|---|---|
+| Shader text (the key) | Which registers hold the colours, whether the program writes depth | `SHADER_CONTROL` (`0x1D60`) |
+| | Number of colour targets | `COLOR_TARGET` (`0x0220`) |
+| | Two-sided colours, fog mode, 2D texture coordinates | `0x142C`, `FOG_MODE` (`0x08CC`), `TEX_COORD_CONTROL` (`0x0B40`) |
+| Pipeline | Kind of list, formats of the targets | `VERTEX_BEGIN_END`, `SURFACE_FORMAT` |
+| | Culling and winding; polygons only | `0x183C`, `0x1830`, `0x1834` |
+| | Depth offset; polygons only | `0x0A68`, `0x0A78`, `0x0A7C` |
+| | Clip or clamp at the near and far planes | `ZMIN_MAX_CONTROL` (`0x1D78`) |
+| | Depth test, compare and write | `0x0A74`, `0x0A6C`, `0x0A70` |
+| | Stencil compare, operations and masks | `0x0328`-`0x0344`; back faces: `0x0348`-`0x0364` |
+| | Blending | `0x0310`-`0x0320`; other targets on or off: `0x036C` |
+| | Colour masks | `0x0324`; other targets: `0x0370` |
+| Dynamic state | The rectangle that a draw may touch, the depth range | See "Viewport, clip and depth range" |
+| | Blend constant | `BLEND_COLOR` (`0x031C`), and `0x037C` for `F_W16Z16Y16X16` |
+| | Stencil reference | `0x0334` |
+| Uniform buffers | Viewport transform, `TRANSFORM_BRANCH_BITS` (`0x1FF8`), vertex program constants | `0x0A20`-`0x0A3C`, `0x1F00`-`0x1F7C` |
+| | Window position, fog parameters, inline constants | `SHADER_WINDOW` (`0x1D88`), `0x08D0`-`0x08D4`, the fragment program itself |
+
+While the depth test, the stencil test or blending is off, changes to its other registers make no new pipeline.
+
+A draw uses its colour surfaces when `COLOR_TARGET` names them and some colour mask lets a channel through. It uses the
+depth surface when the depth or the stencil test is on. A draw that uses neither is skipped.
+
+**Depth offset.** The game gives the constant part of a depth offset in units. The renderer takes a unit as 2^-24 for
+`Z24S8`, because Mesa's nv30 driver writes twice OpenGL's units, which are 2^-23 for that format. It takes a unit as
+2^-16 for `Z16`, which is an assumption (see "Open questions" in [docs/plan.md](plan.md)). Direct3D 12 counts the same
+way. NVIDIA's Vulkan driver counts in units of 2^-23 and 2^-15, measured with the `draw` test, so `src/brr.c` halves the
+offset for both formats there (RPCS3's `VKDraw.cpp` does so for `Z24S8` only). On a target held as 32-bit float, the
+offset reaches the host unchanged, in the host's own units.
+
+#### Viewport, clip and depth range
+
+- **Position.** The host's viewport is always the whole target. The vertex shader puts each vertex where
+  `VIEWPORT_SCALE` and `VIEWPORT_TRANSLATE` place it on the surface. The RSX counts y downwards from the top left corner
+  and the host's clip space has y up, so the shader turns y over.
+- **Clip.** A draw touches only the pixels that lie in the surface clip, the scissor rectangle, the viewport's rectangle
+  (`0x0A00` and `0x0A04`) and the target. A clear ignores the viewport's rectangle. RPCS3 does the same
+  (`RSXGraphEngine.cpp`).
+- **Antialiased surfaces.** They are held at sample resolution, so positions and rectangles are scaled up to samples.
+  Each sample is drawn as a pixel of its own.
+- **Depth.** `CLIP_MIN` (`0x0394`) and `CLIP_MAX` (`0x0398`) become the depth range of the host's viewport; either may
+  be the lower one. The shader scales depth so that it keeps the value that the RSX's viewport gives it.
+  `ZMIN_MAX_CONTROL` then chooses what happens outside the range: with bit 0 set and bit 4 clear, the shape is cut
+  there; otherwise its depth is clamped to the range.
+- **Window position.** A fragment program that reads its position gets it in the RSX's pixels, not in samples.
+  `SHADER_WINDOW` chooses whether y counts from the top or from the bottom of the window height it holds, and whether a
+  pixel's centre lies at .5 or at a whole number.
+
+#### Shaders and pipelines
+
+- **The shader cache.** A shader is looked up by the program's id, its stage, its canonical stream and the key. Key
+  fields that the program does not depend on are left out first, so they make no second shader.
+- **The first use of a program waits.** A program that is not in the cache goes through the emitter, DXC and the
+  graphics driver while the draw, and with it the game's command stream, waits. DXC alone may take up to its 30 s limit.
+  The interpreter shader and the disk cache of step 3 are to remove the wait.
+- **When a shader can't be made.** This happens when the emitter refuses the program, DXC fails or runs out of time, or
+  the driver refuses the shader. The renderer prints `[brr] draws with vertex program <id> are skipped: <reason>` (or
+  `fragment program`) once for each program and key, keeps the failure in the cache, and skips every draw that needs the
+  shader.
+- **The pipeline cache.** A pipeline is looked up by its shaders, its state and the formats of its targets. If one can't
+  be made, the renderer prints `[brr] draws with one pipeline are skipped: <reason>` once for that pipeline.
+- **When too much is kept.** At 4096 pipelines, all pipelines are dropped. At 128 MiB of programs, all shaders and
+  pipelines are dropped; each shader counts as the size of its program's canonical stream plus 16 KiB for what the
+  driver may keep. Dropped ones, failures included, are made again when a draw needs them.
+
+#### Limits of a draw
+
+| Limit | Value | What happens there |
+|---|---|---|
+| Vertices, or separate ranges of them, in a draw | 4,194,304 (`BRR_MAX_VERTICES`) | The draw is skipped |
+| Immediate vertices in a draw | 262,144 (`BRR_MAX_IMMEDIATE`) | The draw is skipped |
+| `INLINE_ARRAY` data in a draw | 64 KiB (`RSX_DSP_INLINE_MAX_BYTES`, a limit of the vendored register file) | The draw is skipped |
+| Guest memory from the first byte to the last of a draw's indices, or of one run of its arrays | 64 MiB (`BRR_MAX_SPREAD`) | The draw is skipped |
+| Samplers bound in one command buffer | 2048 (`BRR_CMD_SAMPLERS`) | The command buffer is submitted first; see "SDL3's GPU API" in [docs/plan.md](plan.md) |
+| Upload and other short-lived GPU memory | 256 MB for each command buffer (`BRR_CMD_BUDGET`) | The renderer submits, or waits for the GPU; see "GPU memory" in "Render targets and guest memory" |
+| Pipelines and programs kept | 4096 pipelines, 128 MiB of programs | See "Shaders and pipelines" |
+
+A draw skipped at one of these limits has a one-time message (see "Not implemented yet"). These draws are skipped with
+no message:
+
+- a draw with no fragment program (`SHADER_PROGRAM` 0);
+- a draw with no vertices, no whole primitive or an unknown primitive;
+- a draw whose rectangle is empty, and polygons with both faces culled;
+- a draw that uses neither a colour nor a depth surface.
 
 ### Not implemented yet
 
 - `G8B8` surfaces.
 - Clears of the two wide float formats (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`).
 - Antialiased swizzled surfaces, swizzled surfaces larger than `8192x8192`, swizzled surfaces of formats wider than
-  4 bytes (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`), and swizzled surfaces over a tile in main memory.
+  4 bytes (`F_W16Z16Y16X16`, `F_W32Z32Y32X32`), swizzled surfaces moved by `WINDOW_OFFSET`, and swizzled surfaces over a
+  tile in main memory.
 - Tile compression, and reading a main-memory display buffer without a matching render target through a tile
   (`ps3recomp` passes local display buffers only, so this can occur only in hand-made captures).
-- Depth targets on a GPU backend that accepts neither DXIL nor SPIR-V shaders, such as Metal (see "Depth formats").
+- Depth targets and draws on a GPU backend that accepts neither DXIL nor SPIR-V shaders, such as Metal (see "Depth
+  formats").
 - Clears of only some colour channels.
-- Draws, textures and occlusion queries.
-- Shaders in draws. The HLSL emitter and the DXC helper exist (see "From a program to a host shader"), but nothing in
-  the renderer calls them. Step 3 in "Order of the work" in [docs/plan.md](plan.md) lists what is left, and the draw
-  state, such as alpha test, that the emitter does not cover yet.
+- Textures. Each one reads as white, in both shader stages (step 4 in "Order of the work" in [docs/plan.md](plan.md)).
+- Occlusion queries.
+- The interpreter shader and the disk cache. Without them, a new program makes the game wait for DXC (see "Shaders and
+  pipelines").
+- Draws to `B8` and `G8B8` colour surfaces and to 24-bit float depth surfaces. They are skipped.
+- Indices sent through the command stream (`ARRAY_ELEMENT16` and `ARRAY_ELEMENT32`). The vendored register file does not
+  pass them on, so a draw that has only such indices has no vertices, and is skipped with no message.
+- Draw state that has no effect yet: alpha test, depth bounds test, sRGB output, point size (points are one pixel),
+  point sprites, flat shading, user clip planes, the mask of vertex outputs in use (`VP_RESULT_EN`), polygon modes
+  (faces drawn as lines or points), line width, logic ops and dithering.
+- Three details of blending and stencil:
+  - the back faces of two-sided stencil use the front's reference and masks, because SDL3 has one of each for both;
+  - a blend that multiplies one colour by the blend constant's colour and the other by its alpha uses the colour for
+    both;
+  - the signed blend equations (`0xF005` to `0xF007`) blend as the plain ones.
+- Recovery when the graphics driver resets the GPU (see "Known limits of shader programs").
 - The 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) on the GPU. In `ps3recomp` they stay walker CPU copies, which
   reach the renderer through the `guest_read` and `guest_wrote` hooks.
 - `NV0039` copies on the GPU (currently made by the renderer on the CPU; see "Subchannel bindings and NV0039 copies").
@@ -1121,11 +1393,12 @@ The renderer prints a one-time warning on `stderr` the first time it skips each 
 - a clear of only some colour channels (the depth and stencil part of the clear still runs);
 - a colour clear of `G8B8` or of one of the two wide float formats (one warning for both; the depth and stencil part of
   the clear still runs);
-- a clear of an antialiased swizzled surface or a swizzled surface larger than `8192x8192` (one warning for both; the
-  whole clear is skipped, depth and stencil included);
-- a swizzled surface of a format wider than 4 bytes (`F_W16Z16Y16X16` or `F_W32Z32Y32X32`; not reached by clears yet,
-  since those formats have no clears yet);
+- a clear of, or a draw to, a swizzled surface that is antialiased, larger than `8192x8192` or moved by `WINDOW_OFFSET`
+  (one warning for all three; skipped whole, depth and stencil included);
+- a draw to a swizzled surface of a format wider than 4 bytes (`F_W16Z16Y16X16` or `F_W32Z32Y32X32`; clears don't reach
+  this, since those formats have no clears yet);
 - a swizzled surface over a tile in main memory (not drawn);
+- a render target larger than `8192x8192`, and one more target than the 64 the renderer keeps (not drawn);
 - a render target over a tile whose rows overlap, whose range or window does not fit in 4 GB, or whose window is not
   mapped (not drawn);
 - a main-memory tile with an offset, size or pitch that `libgcm` does not take, or that ends within a 64-row band of
@@ -1134,9 +1407,20 @@ The renderer prints a one-time warning on `stderr` the first time it skips each 
 - an `NV0039` copy with a DMA handle, format or size the renderer does not take (non-memory DMA handle, stride outside
   1-4, over 64 MB copied (`LINE_LENGTH * LINE_COUNT`), a source or destination byte span over 64 MB, or a span outside
   the 4 GB offset range);
-- an `NV0039` copy whose source or destination falls outside mapped guest memory.
+- an `NV0039` copy whose source or destination falls outside mapped guest memory;
+- a draw with a program that does not decode (one warning for each stage and reason; see "The shader dump");
+- a draw to a `B8` or `G8B8` surface, or to a 24-bit float depth surface;
+- a draw whose colour or depth surfaces overlap;
+- a draw of over 4 million vertices; and one with too many ranges, immediate vertices or `INLINE_ARRAY` bytes, or for
+  which memory ran out (see "Limits of a draw");
+- a draw whose vertices, or whose indices, reach unmapped guest memory or lie too far apart (one warning for each).
 
-In `ps3recomp`'s host harness (`ps3recomp_host`), only the default clear scene passes. Its draw modes (`--draw`,
-`--tex`, `--tex-io`, `--depth`, `--quads`) fail as expected because drawing is not implemented yet. Its other
-graphics modes (such as `--shader`, `--rtt` and `--mrt`) print that there is nothing to check, or that they are
-skipped, and exit with success.
+Two more one-time warnings belong to draws that are done, but not as the RSX does them: a program that samples a texture
+(it reads as white), and a vertex array of type 0 (it is not read).
+
+In `ps3recomp`'s host harness (`ps3recomp_host`), only the default clear scene passes. The modes `--draw`, `--depth` and
+`--quads` fail because they draw without a fragment program, and the renderer skips such draws. The modes `--tex` and
+`--tex-io` fail because their texture reads as white. To run these two, put `brr_shader_compiler` and `dxcompiler.dll`
+beside `ps3recomp_host`; a Ninja build puts them one folder higher. The harness's other graphics modes (such as
+`--shader`, `--rtt` and `--mrt`) check nothing: they print that there is nothing to check, or that they are skipped, and
+exit with success.
