@@ -1418,6 +1418,15 @@ static int contractible(const uint32_t* w, size_t n)
     return left;
 }
 
+/* Whether a SPIR-V module has a variable for the size of points, which Vulkan needs from a vertex shader. */
+static int has_point_size(const uint32_t* w, size_t n)
+{
+    for (size_t i = 5; i < n && w[i] >> 16; i += w[i] >> 16)
+        if (w[i] == (4u << 16 | 71) && w[i + 2] == 11 && w[i + 3] == 1) /* OpDecorate id BuiltIn PointSize */
+            return 1;
+    return 0;
+}
+
 /* Compiles a decoded program to both targets; returns 0 when the emitter refuses it. */
 static int compile_both(const char* name, const brr_prog* p)
 {
@@ -1430,6 +1439,7 @@ static int compile_both(const char* name, const brr_prog* p)
         CHECK(bin && n, "%s, %s: %s\n%s", name, spirv ? "SPIR-V" : "DXIL", SDL_GetError(), h.text);
         const int left = bin && spirv ? contractible(bin, n / 4) : 0;
         CHECK(!left, "%s: %d operations may be fused\n%s", name, left, h.text);
+        CHECK(!bin || !spirv || has_point_size(bin, n / 4) == (p->stage == BRR_VERTEX), "%s: the size of points", name);
         SDL_free(bin);
     }
     brr_hlsl_free(&h);

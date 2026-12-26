@@ -46,7 +46,7 @@ endif()
 # The renderer. It needs nothing from ps3recomp at link time: everything arrives through the hook table and the
 # guest-memory callback, so the replay host and the tests build without ps3recomp.
 add_library(baiser_rsx STATIC src/brr.c src/capture.c src/surface.c src/program.c src/program_text.c src/vp_decode.c
-                              src/fp_decode.c src/hlsl.c src/dxc.c)
+                              src/fp_decode.c src/hlsl.c src/dxc.c src/pipeline.c src/state.c src/vertex.c)
 target_include_directories(baiser_rsx PUBLIC include)
 target_link_libraries(baiser_rsx PUBLIC SDL3::SDL3-static PRIVATE brr_rsx_dispatch)
 brr_warnings(baiser_rsx)
@@ -99,6 +99,9 @@ if(BRR_BUILD_TESTS)
     file(GLOB _goldens CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/*.png")
     foreach(g ${_goldens})
         get_filename_component(s "${g}" NAME_WE)
+        if(s STREQUAL "draw" AND NOT WIN32)
+            continue() # no DXC (below)
+        endif()
         add_test(NAME scene_${s}
                  COMMAND brr_replay "${_scene_dir}/${s}.brrc" --golden "${g}" --out "${_scene_dir}/${s}.png")
         set_tests_properties(scene_${s} PROPERTIES FIXTURES_REQUIRED scenes)
@@ -117,6 +120,13 @@ if(BRR_BUILD_TESTS)
     target_include_directories(brr_program_test PRIVATE src)
     brr_warnings(brr_program_test)
     add_test(NAME programs COMMAND brr_program_test)
+
+    # Vertex formats, primitives and draw state, with no GPU.
+    add_executable(brr_draw_state_test tests/draw_state.c)
+    target_link_libraries(brr_draw_state_test PRIVATE baiser_rsx brr_rsx_dispatch)
+    target_include_directories(brr_draw_state_test PRIVATE src)
+    brr_warnings(brr_draw_state_test)
+    add_test(NAME draw_state COMMAND brr_draw_state_test)
 
     # The HLSL emitter: programs compiled by DXC, drawn on the GPU and read back. shortcut: Windows only, because
     # Microsoft's archive for Linux is not pinned yet; add it when a Linux build is checked.
@@ -137,9 +147,16 @@ if(BRR_BUILD_TESTS)
         target_link_libraries(brr_hlsl_test PRIVATE baiser_rsx)
         target_include_directories(brr_hlsl_test PRIVATE src)
         brr_warnings(brr_hlsl_test)
-        add_custom_command(TARGET brr_hlsl_test POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                           "${dxc_SOURCE_DIR}/bin/${_dxc_arch}/dxcompiler.dll" "$<TARGET_FILE_DIR:brr_hlsl_test>")
+        add_custom_command(TARGET brr_shader_compiler POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                           "${dxc_SOURCE_DIR}/bin/${_dxc_arch}/dxcompiler.dll" "$<TARGET_FILE_DIR:brr_shader_compiler>")
         add_test(NAME hlsl COMMAND brr_hlsl_test)
+
+        # Draws through the hooks, with guest memory in the test process.
+        add_executable(brr_draw_test tests/draw.c)
+        target_link_libraries(brr_draw_test PRIVATE baiser_rsx)
+        target_include_directories(brr_draw_test PRIVATE third_party/ps3recomp) # rsx_tiling.h, as above
+        brr_warnings(brr_draw_test)
+        add_test(NAME draw COMMAND brr_draw_test)
     endif()
 
     # A record whose size wraps in 32 bits must be refused, not read past the end of the file.
@@ -163,11 +180,13 @@ if(BRR_BUILD_TESTS)
     set_tests_properties(ucode_dump PROPERTIES PASS_REGULAR_EXPRESSION "${_dump_re}")
     set_tests_properties(ucode_dump PROPERTIES FAIL_REGULAR_EXPRESSION "${_twice_re}")
     set_tests_properties(ucode_far PROPERTIES PASS_REGULAR_EXPRESSION "reaches unmapped guest memory")
-    set_tests_properties(ucode_noend PROPERTIES PASS_REGULAR_EXPRESSION "fragment program not dumped: .*no END within")
-    set_tests_properties(ucode_start PROPERTIES PASS_REGULAR_EXPRESSION "vertex program not dumped: .*past slot 543")
+    set_tests_properties(ucode_noend PROPERTIES
+                         PASS_REGULAR_EXPRESSION "fragment program is not decoded: .*no END within")
+    set_tests_properties(ucode_start PROPERTIES
+                         PASS_REGULAR_EXPRESSION "vertex program is not decoded: .*past slot 543")
     # Both stages refuse the draw with the same code: each must say so, under its own name.
-    set(_target_re "vertex program not dumped: a branch or block target lies outside the program.*")
-    string(APPEND _target_re "fragment program not dumped: a branch or block target lies outside the program")
+    set(_target_re "vertex program is not decoded: a branch or block target lies outside the program.*")
+    string(APPEND _target_re "fragment program is not decoded: a branch or block target lies outside the program")
     set_tests_properties(ucode_target PROPERTIES PASS_REGULAR_EXPRESSION "${_target_re}")
 
     # ps3recomp's own clear scene, through the walker, the hooks and the renderer.

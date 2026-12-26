@@ -132,4 +132,4 @@ uint32_t brr_backend_readback_center(void)
     return argb;
 }
 
-uint32_t brr_backend_guest_draws(void) { return 0; } /* no guest programs before step 3 */
+uint32_t brr_backend_guest_draws(void) { return 0; } /* not counted */

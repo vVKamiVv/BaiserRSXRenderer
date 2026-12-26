@@ -493,6 +493,65 @@ static void ucode_target(scene* s)
     draw(s);
 }
 
+/* Two rectangles through the shaders. The first comes from arrays and 16-bit indices in guest memory, in reverse; the
+ * second is an INLINE_ARRAY stream. The viewport has y up, as games set it. */
+static void scene_draw(scene* s)
+{
+    /* o[HPOS] = v[0]; o[COL0] = v[3] */
+    static const uint32_t vp[2][4] = {
+        {0x401F9C6Cu, 0x0040000Du, 0x8106C083u, 0x6041FF80u},
+        {0x401F9C6Cu, 0x0040030Du, 0x8106C083u, 0x6041FF85u},
+    };
+    static const uint32_t fp[4] = {0x01003E01u, 0x1C9DC801u, 0, 0}; /* R0 = COL0 */
+    static const float viewport[8] = {W / 2, H / 2, 0.5f, 0, W / 2, -(float)H / 2, 0.5f, 0};
+    static const float corner[2][4][2] = {{{-0.5f, 0.5f}, {-0.5f, -0.5f}, {0, -0.5f}, {0, 0.5f}},
+                                          {{0.25f, 0.75f}, {0.25f, 0.25f}, {0.5f, 0.25f}, {0.5f, 0.75f}}};
+    static const uint32_t colour[2] = {0xFF3060C0u, 0xFFE0A020u};
+    uint8_t mem[512] = {0}; /* the program, then 4 vertices at 256 and the indices at 304 */
+    uint32_t stream[2][12];
+    const uint32_t where[2] = {0, FP_AT};
+    for (uint32_t r = 0; r < 2; r++)
+        for (uint32_t i = 0; i < 4; i++) {
+            memcpy(&stream[r][3 * i], corner[r][i], 8);
+            stream[r][3 * i + 2] = colour[r] << 8 | colour[r] >> 24; /* the bytes are red, green, blue, alpha */
+        }
+    fp_slot(mem, fp);
+    for (uint32_t i = 0; i < 12; i++)
+        for (uint32_t k = 0; k < 4; k++) mem[256 + 4 * i + k] = (uint8_t)(stream[0][i] >> (24 - 8 * k));
+    for (uint32_t i = 0; i < 4; i++) mem[304 + 2 * i + 1] = (uint8_t)(13 - i);
+    brr_capture_write(s->c, BRR_REC_MEMORY, where, 2, mem, sizeof mem);
+
+    display(s, 0, 0x00400000u, PITCH, W, H);
+    surface(s, FMT_A8R8G8B8, 0x00400000u, 0, 0, W, H);
+    clear(s, 0xFF101830u);
+    vp_upload(s, 0, vp, 2);
+    method(s, VP_START_FROM_ID, 0);
+    method(s, SHADER_PROGRAM, FP_AT | 1);
+    method(s, 0x1D60, 0x40); /* SHADER_CONTROL: the output is R0 */
+    for (uint32_t i = 0; i < 8; i++) { /* VIEWPORT_TRANSLATE, then VIEWPORT_SCALE */
+        uint32_t bits;
+        memcpy(&bits, &viewport[i], 4);
+        method(s, 0x0A20 + 4 * i, bits);
+    }
+    method(s, 0x1680, FP_AT + 256 - 10 * 12);     /* VERTEX_DATA_ARRAY_OFFSET: element 10 is the first corner */
+    method(s, 0x1740, 2 | 2 << 4 | 12 << 8);      /* VERTEX_DATA_ARRAY_FORMAT: 2 floats, stride 12 */
+    method(s, 0x168C, FP_AT + 256 - 10 * 12 + 8); /* attribute 3 */
+    method(s, 0x174C, 4 | 4 << 4 | 12 << 8);      /* 4 normalised bytes */
+    method(s, 0x173C, 0);                         /* VERTEX_DATA_BASE_INDEX */
+    method(s, 0x181C, FP_AT + 304);               /* INDEX_ARRAY_ADDRESS */
+    method(s, 0x1820, 1 << 4);                    /* INDEX_ARRAY_DMA: local memory, 16 bits */
+    method(s, BEGIN_END, 8);                      /* quads */
+    method(s, 0x1824, 3u << 24);                  /* DRAW_INDEX_ARRAY: 4 from 0 */
+    method(s, BEGIN_END, 0);
+    method(s, BEGIN_END, 8);
+    for (uint32_t i = 0; i < 12; i++) method(s, 0x1818, stream[1][i]); /* INLINE_ARRAY */
+    method(s, BEGIN_END, 0);
+    flip(s, 0);
+    expect_rect(s, 0, 0, W, H, 0xFF101830u);
+    expect_rect(s, 320, 180, 320, 360, colour[0]);
+    expect_rect(s, 800, 90, 160, 180, colour[1]);
+}
+
 typedef struct scene_def {
     const char* name;
     void (*write)(scene*);
@@ -512,6 +571,7 @@ static const scene_def k_scenes[] = {
     {"m2mf_display", scene_m2mf_display, 64, 32},
     {"tiled_target", scene_tiled_target, 64, 80},
     {"tile_after_draw", scene_tile_after_draw, 64, 80},
+    {"draw", scene_draw, W, H},
 };
 
 static const scene_def k_ucode[] = {

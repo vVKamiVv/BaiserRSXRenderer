@@ -9,11 +9,13 @@
  */
 #include "brr/brr.h"
 #include "brr/capture.h"
-#include "program.h"
+#include "pipeline.h"
 #include "rsx_dispatch.h"
 #include "rsx_tiling.h"
 #include "shaders/shaders.h"
+#include "state.h"
 #include "surface.h"
+#include "vertex.h"
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -43,10 +45,15 @@ enum { OBJ_NONE, OBJ_NV4097, OBJ_NV0039, OBJ_NV3062, OBJ_NV309E, OBJ_NV308A, OBJ
 #define REG_PITCH_Z        0x022C
 #define REG_PITCH_C        0x0280
 #define REG_PITCH_D        0x0284
+#define REG_WINDOW_OFFSET  0x02B8 /* x in bits 0-15, y in 16-31 */
 #define REG_SCISSOR_H      0x08C0
 #define REG_SCISSOR_V      0x08C4
 #define REG_SHADER_PROGRAM 0x08E4 /* bits 0-1: 1 local, 2 main; the rest the offset; raw 0: no program */
 #define REG_CONTROL0       0x03B0 /* bit 12: float depth (RPCS3, rpcs3/Emu/RSX/rsx_decode.h) */
+#define REG_FOG_MODE          0x08CC
+#define REG_TEX_COORD_CONTROL 0x0B40 /* one for each of the ten texture coordinates */
+#define REG_TWO_SIDE_LIGHT    0x142C
+#define REG_FREQUENCY_DIVIDER 0x1FC0 /* FREQUENCY_DIVIDER_OPERATION: a bit per attribute, 1 modulo, 0 division */
 
 /* Depth-target pipelines, by what they do (the shaders are in src/shaders): */
 enum {
@@ -95,6 +102,32 @@ typedef struct display_buffer {
     uint32_t set, location, offset, pitch, width, height;
 } display_buffer;
 
+/* Vertices [first, first + count) of a draw: DRAW_ARRAYS and DRAW_INDEX_ARRAY name at most 256 at a time, and a
+ * primitive can go on from one batch to the next. */
+typedef struct batch {
+    uint32_t first, count;
+} batch;
+
+/* What the open VERTEX_BEGIN_END has been given, drawn at its end. */
+typedef struct vertex_list {
+    uint32_t prim;
+    enum { VERTS_NONE, VERTS_ARRAYS, VERTS_INDEXED, VERTS_INLINE, VERTS_IMMEDIATE } source;
+    int failed; /* too many, or out of memory: the draw is skipped */
+    batch* batches;
+    uint32_t nbatches, batch_cap;
+    float (*imm)[16][4]; /* all attributes at each immediate vertex */
+    uint32_t nimm, imm_cap;
+    const uint8_t* inl; /* INLINE_ARRAY's stream */
+    uint32_t inl_bytes, ninline;
+    uint32_t dropped; /* the dispatcher's count of lost streams, at BEGIN */
+} vertex_list;
+
+#define BRR_MAX_VERTICES   (4u << 20)
+#define BRR_MAX_IMMEDIATE  (1u << 18) /* each takes 256 bytes */
+#define BRR_MAX_SPREAD     (64u << 20) /* bytes from a draw's first vertex or index in guest memory to its last */
+#define BRR_DRAW_BYTES     (64u << 10) /* of GPU memory beside vertices, at most: uniforms, descriptors, commands */
+#define BRR_GEOMETRY_BYTES (4u << 20) /* the least size of a submission's vertex and index block */
+
 struct brr {
     rsx_raw_hooks hooks;
     rsx_dispatch* rsx;
@@ -116,14 +149,25 @@ struct brr {
 
     /* Depth targets go through shaders: SDL3's Vulkan backend copies depth and stencil to and from buffers both at
      * once, which Vulkan forbids, and Direct3D 12 copies depth only as whole subresources. Made at the first depth
-     * clear: zs_state 1 when ready, -1 when this GPU can't have them. */
+     * clear or draw: zs_state 1 when ready, -1 when this GPU can't have them. */
     int zs_state;
     int no_d24s8;
+    float bias_unit; /* what a depth offset is multiplied by for this driver */
     SDL_GPUShader* sh[4]; /* fullscreen, const, load, pack */
     SDL_GPUSampler* nearest;
     SDL_GPUGraphicsPipeline* pack_pipe;
     SDL_GPUTextureFormat zs_fmt[ZS_FORMATS];
     SDL_GPUGraphicsPipeline* zs_pipe[ZS_FORMATS][ZS_KINDS];
+
+    vertex_list verts;
+    brr_pipelines* pipelines; /* made at the first draw */
+    SDL_GPUTexture* white;    /* 1x1, for textures that are not done yet */
+    /* The vertices and indices of the open command buffer's draws, written at geo_map and uploaded before it runs. */
+    SDL_GPUCommandBuffer* geo_cmd;
+    SDL_GPUTransferBuffer* geo_up;
+    SDL_GPUBuffer* geo;
+    uint8_t* geo_map; /* NULL when there is no block */
+    uint32_t geo_size, geo_used;
 
     target targets[BRR_MAX_TARGETS];
     uint32_t ntargets;
@@ -148,10 +192,14 @@ struct brr {
 
     brr_capture* cap; /* written under `lock` */
 
-    uint64_t dumped[256]; /* BRR_SHADER_DUMP: ids of the programs printed so far */
+    int dump;             /* BRR_SHADER_DUMP is set */
+    uint64_t dumped[256]; /* ids of the programs printed so far */
     uint32_t ndumped;
 
     uint64_t cmd_bytes; /* transient GPU memory the open command buffer holds (spent) */
+    uint32_t cmd_samplers; /* sampler bindings in the open command buffer (samplers) */
+    uint64_t gpu_bytes; /* the same of those submitted since budget_fence */
+    SDL_GPUFence* budget_fence;
     uint32_t last_clear;
     uint32_t flips;
 };
@@ -191,28 +239,75 @@ static SDL_GPUCommandBuffer* cmd(brr* r)
     return r->cmd;
 }
 
-static void submit(brr* r)
+/* The draws' vertices go up in a command buffer of their own, submitted first: a copy can't stand inside a render
+ * pass, and this way none has to be ended for one. */
+static void upload_geometry(brr* r)
 {
-    if (r->cmd) SDL_SubmitGPUCommandBuffer(r->cmd);
-    r->cmd = NULL;
-    r->cmd_bytes = 0;
+    if (!r->geo_map) return;
+    SDL_UnmapGPUTransferBuffer(r->dev, r->geo_up);
+    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(r->geo_cmd);
+    const SDL_GPUTransferBufferLocation from = {r->geo_up, 0};
+    const SDL_GPUBufferRegion to = {r->geo, 0, r->geo_used};
+    SDL_UploadToGPUBuffer(cp, &from, &to, false);
+    SDL_EndGPUCopyPass(cp);
+    SDL_SubmitGPUCommandBuffer(r->geo_cmd);
+    SDL_ReleaseGPUTransferBuffer(r->dev, r->geo_up);
+    SDL_ReleaseGPUBuffer(r->dev, r->geo);
+    r->geo_up = NULL;
+    r->geo = NULL;
+    r->geo_map = NULL;
 }
 
-/* Textures and transfer buffers released while a command buffer uses them live until it completes. Past this much,
- * the buffer is submitted, so a run of loads with nothing between them to submit can't take all GPU memory. */
+/* Textures and buffers released while a command buffer uses them live until it completes. Past this much, the buffer
+ * is submitted, and each time this much has been submitted, the GPU must have finished what came before it: a run of
+ * loads or draws with nothing between them that waits can't take all GPU memory. */
 #define BRR_CMD_BUDGET (256ull << 20)
+static void submit(brr* r)
+{
+    upload_geometry(r);
+    r->cmd_samplers = 0;
+    if (!r->cmd) return;
+    r->gpu_bytes += r->cmd_bytes;
+    r->cmd_bytes = 0;
+    if (r->gpu_bytes <= BRR_CMD_BUDGET) {
+        SDL_SubmitGPUCommandBuffer(r->cmd);
+        r->cmd = NULL;
+        return;
+    }
+    SDL_GPUFence* f = SDL_SubmitGPUCommandBufferAndAcquireFence(r->cmd);
+    r->cmd = NULL;
+    r->gpu_bytes = 0;
+    if (r->budget_fence) {
+        SDL_WaitForGPUFences(r->dev, true, &r->budget_fence, 1);
+        SDL_ReleaseGPUFence(r->dev, r->budget_fence);
+    }
+    r->budget_fence = f;
+}
+
 static void spent(brr* r, uint64_t bytes)
 {
     r->cmd_bytes += bytes;
     if (r->cmd_bytes > BRR_CMD_BUDGET) submit(r);
 }
 
+/* Called before a draw that binds up to n samplers. On Direct3D 12, SDL 3.4.22 keeps the samplers of a command buffer
+ * in a heap of 2048 and writes past its end when a draw's don't fit in the rest
+ * (D3D12_INTERNAL_WriteGPUDescriptors), so the command buffer is submitted first. */
+#define BRR_CMD_SAMPLERS 2048u
+static void samplers(brr* r, uint32_t n)
+{
+    if (r->cmd_samplers + n > BRR_CMD_SAMPLERS) submit(r);
+    r->cmd_samplers += n;
+}
+
 static void submit_and_wait(brr* r)
 {
     if (!r->cmd) return;
+    upload_geometry(r);
     SDL_GPUFence* f = SDL_SubmitGPUCommandBufferAndAcquireFence(r->cmd);
     r->cmd = NULL;
     r->cmd_bytes = 0;
+    r->cmd_samplers = 0;
     if (f) {
         SDL_WaitForGPUFences(r->dev, true, &f, 1);
         SDL_ReleaseGPUFence(r->dev, f);
@@ -291,6 +386,7 @@ static void blit(brr* r, SDL_GPUTexture* src, uint32_t sx, uint32_t sy, uint32_t
     b.destination.h = dh;
     b.load_op = load;
     b.filter = filter;
+    samplers(r, 1);
     SDL_BlitGPUTexture(cmd(r), &b);
 }
 
@@ -464,7 +560,8 @@ static int zs_init(brr* r)
     const SDL_GPUShaderFormat have = SDL_GetGPUShaderFormats(r->dev);
     const int spv = (have & SDL_GPU_SHADERFORMAT_SPIRV) != 0;
     if (!spv && !(have & SDL_GPU_SHADERFORMAT_DXIL)) {
-        fprintf(stderr, "[brr] depth targets need DXIL or SPIR-V shaders; depth and stencil clears are skipped\n");
+        fprintf(stderr, "[brr] this GPU driver takes neither DXIL nor SPIR-V; draws and depth and stencil clears are "
+                        "skipped\n");
         return 0;
     }
     static const struct {
@@ -505,6 +602,11 @@ static int zs_init(brr* r)
     si.address_mode_u = si.address_mode_v = si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     r->nearest = SDL_CreateGPUSampler(r->dev, &si);
     if (!r->nearest) return 0;
+    /* NVIDIA's Vulkan driver counts a depth offset in units of 2^-23 for D24S8 and 2^-15 for D16, twice Direct3D's
+     * (seen for D24S8 in RPCS3's VKDraw.cpp too; tests/draw.c measures both). */
+    const char* driver = SDL_GetStringProperty(SDL_GetGPUDeviceProperties(r->dev),
+                                               SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, "");
+    r->bias_unit = !strcmp(SDL_GetGPUDeviceDriver(r->dev), "vulkan") && !strcmp(driver, "NVIDIA") ? 0.5f : 1.0f;
     /* D24S8 is optional on some GPUs; D32S8 holds Z24S8 there (docs/plan.md, "SDL3's GPU API"). */
     r->no_d24s8 = !SDL_GPUTextureSupportsFormat(r->dev, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT,
                                                 SDL_GPU_TEXTURETYPE_2D,
@@ -644,6 +746,7 @@ static uint32_t get_be(const uint8_t* p, uint32_t bpp)
 static void zs_load(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
     const uint32_t w = x1 - x0, h = y1 - y0, bpp = t->fmt->bpp;
+    samplers(r, 2 * 9); /* both textures, for the depth and each stencil bit */
     SDL_GPUTexture* zt = new_texture(r, SDL_GPU_TEXTUREFORMAT_R32_FLOAT, w, h);
     SDL_GPUTexture* st = new_texture(r, SDL_GPU_TEXTUREFORMAT_R8_UNORM, w, h);
     SDL_GPUTransferBufferCreateInfo ti;
@@ -711,6 +814,7 @@ static void zs_load(brr* r, target* t, const uint8_t* mem, uint32_t x0, uint32_t
 static int zs_pack(brr* r, target* t, SDL_GPUTexture* out[2])
 {
     const uint32_t w = t->dx1, h = t->dy1;
+    samplers(r, 1);
     SDL_GPUGraphicsPipeline* pp = pack_pipe(r);
     out[0] = pp ? new_texture(r, SDL_GPU_TEXTUREFORMAT_R32_UINT, w, h) : NULL;
     out[1] = out[0] && t->fmt->stencil ? new_texture(r, SDL_GPU_TEXTUREFORMAT_R8_UNORM, w, h) : NULL;
@@ -851,6 +955,8 @@ static void load_target(brr* r, target* t)
 /* Rows of guest memory that something else wrote since the renderer last looked are loaded into the target. The
  * page-write watch, when there is one, skips the look while nothing has written the target's pages; without it,
  * every check hashes the target's memory, and a capture records all of it.
+ * shortcut: every draw checks its targets, which costs 0.5 ms for each 1280x720 one without a watch; check once between
+ * two points where the game can order its writes when a port has to run without the watch.
  * shortcut: a row is the unit, so a row the GPU drew into and the game also wrote comes from memory whole; per-page
  * epochs from the watch would narrow that if a game shows it. */
 static void validate(brr* r, target* t)
@@ -1346,14 +1452,46 @@ static target* surface_target(brr* r, const rsx_dsp_surface* s, uint32_t locatio
                               const brr_surface_format* fmt, uint32_t sw, uint32_t sh)
 {
     if (sw && fmt->bpp > 4) {
-        /* shortcut: texels wider than 4 bytes swizzle in 4-byte units (docs/plan.md, "Hardware facts"), which is not
-         * coded; nothing reaches it until the float formats have clears or draws. */
+        /* shortcut: texels wider than 4 bytes swizzle in 4-byte units (docs/plan.md, "Hardware facts"); do that
+         * when a game draws to one. */
         static int warned;
         warn_once(&warned, "a swizzled surface of a float format is not done; it is not drawn");
         return NULL;
     }
     if (sw) return bind_target(r, location, offset, sw * fmt->bpp, fmt, sw, sh, 1);
     return bind_target(r, location, offset, pitch, fmt, s->clip_x + s->clip_w, s->clip_y + s->clip_h, 0);
+}
+
+/* The surfaces a clear or a draw goes to. WINDOW_OFFSET moves where they start in memory (RPCS3, RSXGraphEngine.cpp,
+ * which found a game that declares its surfaces with it alone). It counts pixels here in both directions; with two rows
+ * of samples a pixel RPCS3 counts rows of samples, and which one the RSX does is open. */
+static void take_surface(const rsx_dispatch* rsx, rsx_dsp_surface* s)
+{
+    rsx_dsp_get_surface(rsx, s);
+    const u32 x = (rsx_dsp_reg(rsx, REG_WINDOW_OFFSET) & 0xFFFFu) * s->aa_sx;
+    const u32 y = (rsx_dsp_reg(rsx, REG_WINDOW_OFFSET) >> 16) * s->aa_sy;
+    const brr_surface_format *cf = brr_color_format(s->color_format), *zf = brr_zeta_format(s->depth_format, 0, 0);
+    for (u32 i = 0; i < 4 && cf; i++) s->color_offset[i] += y * s->color_pitch[i] + x * cf->bpp;
+    if (zf) s->zeta_offset += y * s->zeta_pitch + x * zf->bpp;
+}
+
+/* The size of a swizzled surface, or 0 x 0 for another: 2^w x 2^h, from SURFACE_FORMAT bits 16-23 and 24-31. Its depth
+ * surface is swizzled too: the type field is one for both (Mesa's nv30 driver, nv30_state_validate.c), which never
+ * swizzles an antialiased surface (nv30_miptree.c). 0 when it can't be drawn. */
+static int surface_swizzle(const rsx_dispatch* rsx, const rsx_dsp_surface* s, u32* w, u32* h)
+{
+    static int warned;
+    const u32 f = rsx_dsp_reg(rsx, REG_SURFACE_FORMAT), lw = (f >> 16) & 0xFFu, lh = f >> 24;
+    *w = *h = 0;
+    if (s->raster_type != 2) return 1;
+    if (s->aa_sx * s->aa_sy != 1 || lw > 13 || lh > 13 || rsx_dsp_reg(rsx, REG_WINDOW_OFFSET)) {
+        warn_once(&warned, "a swizzled surface that is antialiased, over 8192x8192 or moved by WINDOW_OFFSET is not "
+                           "done; its clears and draws are skipped");
+        return 0;
+    }
+    *w = 1u << lw;
+    *h = 1u << lh;
+    return 1;
 }
 
 /* The depth and stencil part of CLEAR_SURFACE, into the zeta surface (SURFACE_ZETA_OFFSET, SURFACE_PITCH_Z). */
@@ -1383,7 +1521,7 @@ static void on_clear(void* user, const rsx_dispatch* rsx, u32 mask)
     if (!zs && !colour) return;
 
     rsx_dsp_surface s;
-    rsx_dsp_get_surface(rsx, &s);
+    take_surface(rsx, &s);
     const u32 sh = rsx_dsp_reg(rsx, REG_SCISSOR_H), sv = rsx_dsp_reg(rsx, REG_SCISSOR_V);
     /* The scissor is in pixels; the clip is already at sample resolution for an antialiased surface. */
     const u32 x0 = SDL_max(s.clip_x, (sh & 0xFFFFu) * s.aa_sx);
@@ -1392,20 +1530,9 @@ static void on_clear(void* user, const rsx_dispatch* rsx, u32 mask)
     u32 y1 = SDL_min(s.clip_y + s.clip_h, ((sv & 0xFFFFu) + (sv >> 16)) * s.aa_sy);
     const u32 argb = rsx_dsp_clear_color(rsx);
     if (colour) r->last_clear = argb;
-    /* A swizzled surface is 2^lw x 2^lh, from SURFACE_FORMAT bits 16-23 and 24-31, and so is its depth surface: the
-     * type field is one for both (Mesa's nv30 driver, nv30_state_validate.c), which never swizzles an antialiased
-     * surface (nv30_miptree.c). */
-    u32 sw = 0, swh = 0;
-    if (s.raster_type == 2) {
-        const u32 f = rsx_dsp_reg(rsx, REG_SURFACE_FORMAT), lw = (f >> 16) & 0xFFu, lh = f >> 24;
-        if (s.aa_sx * s.aa_sy != 1 || lw > 13 || lh > 13) {
-            static int warned;
-            warn_once(&warned, "an antialiased swizzled surface, or one over 8192x8192, is not done; its clears are "
-                               "skipped");
-            return;
-        }
-        sw = 1u << lw;
-        swh = 1u << lh;
+    u32 sw, swh;
+    if (!surface_swizzle(rsx, &s, &sw, &swh)) return;
+    if (sw) {
         x1 = SDL_min(x1, sw);
         y1 = SDL_min(y1, swh);
     }
@@ -1840,82 +1967,651 @@ static void dump_one(brr* r, const char* kind, const brr_prog* p)
     free(text);
 }
 
-static void dump_decoded(brr* r, const char* kind, int rc, brr_prog* p)
+/* ---- draws --------------------------------------------------------------------------------------------------- */
+
+/* A copy of `size` guest bytes as the RSX sees them, what it has drawn included; to free. The game may write them
+ * meanwhile: one copy is both what a capture holds and what is used. NULL when they are not all mapped. */
+static uint8_t* rsx_bytes(brr* r, uint32_t location, uint32_t offset, uint32_t size)
 {
-    static int warned[2][8]; /* per stage, one per BRR_DECODE_* code */
-    if (rc) {
-        char msg[128];
-        snprintf(msg, sizeof msg, "%s program not dumped: %s", kind, brr_prog_error(rc));
-        warn_once(&warned[kind[0] == 'f'][(rc + 4) & 7], msg);
-        return;
-    }
-    dump_one(r, kind, p);
-    brr_prog_free(p);
+    const int tiled = touches_tile(r, location, offset, size);
+    uint32_t lo = offset, len = size;
+    flush_range(r, location, offset, size, 0, NULL);
+    if (tiled && !tile_window(r, location, offset, size, &lo, &len)) return NULL;
+    uint8_t* g = guest_at(r, location, lo, len, 0);
+    uint8_t* raw = g ? (uint8_t*)malloc(len) : NULL;
+    if (!raw) return NULL;
+    memcpy(raw, g, len);
+    const uint32_t w[2] = {location, lo};
+    record(r, BRR_REC_MEMORY, w, 2, raw, len);
+    if (!tiled) return raw;
+    uint8_t* bytes = (uint8_t*)malloc(size);
+    if (bytes) view_copy(r, location, raw, lo, len, offset, bytes, size, 1);
+    free(raw);
+    return bytes;
 }
 
-/* The fragment program at `offset`, fetched in growing windows until the decoder finds its END. Under a tile the
- * bytes are read as the RSX sees them, as nv0039_tiled reads them. */
-static void dump_fp(brr* r, uint32_t location, uint32_t offset)
+/* The fragment program SHADER_PROGRAM names, fetched in growing windows until the decoder finds its END. 0 when there
+ * is none or it can't be decoded, and says so. */
+static int fetch_fp(brr* r, const rsx_dispatch* rsx, brr_prog* p)
 {
-    static int unmapped;
-    const uint32_t wins[] = {256, 1024, 4096, 16384, 65536, brr_policy_default.fp_max_slots * 16u};
-    for (size_t i = 0; i < SDL_arraysize(wins); i++) {
-        const uint32_t win = (uint32_t)SDL_min((uint64_t)wins[i], 0x100000000ull - offset);
-        const int tiled = touches_tile(r, location, offset, win);
-        uint32_t lo = offset, len = win;
-        uint8_t* g = !tiled || tile_window(r, location, offset, win, &lo, &len) ? guest_at(r, location, lo, len, 0)
-                                                                                  : NULL;
-        /* shortcut: a program whose window runs past the end of mapped memory is skipped; upgrade to page-sized
-         * windows when one shows up */
-        if (!g) {
-            warn_once(&unmapped, "a fragment program reaches unmapped guest memory and is not decoded");
-            return;
-        }
-        /* The game may write its program meanwhile: one copy is both what the capture holds and what is decoded. */
-        uint8_t* raw = (uint8_t*)malloc(len);
-        if (!raw) return;
-        memcpy(raw, g, len);
-        if (r->cap) {
-            const uint32_t w[2] = {location, lo};
-            record(r, BRR_REC_MEMORY, w, 2, raw, len);
-        }
-        uint8_t* bytes = tiled ? (uint8_t*)malloc(win) : raw;
-        if (!bytes) {
-            free(raw);
-            return;
-        }
-        if (tiled) view_copy(r, location, raw, lo, len, offset, bytes, win, 1);
-        brr_prog p;
-        const int rc = brr_fp_decode(&p, bytes, win, &brr_policy_default);
-        if (bytes != raw) free(bytes);
-        free(raw);
-        if (rc != BRR_DECODE_NEED_MORE) {
-            dump_decoded(r, "fragment", rc, &p);
-            return;
-        }
-    }
-}
-
-/* At VERTEX_BEGIN_END(prim), when the program store, VP_START_FROM_ID and SHADER_PROGRAM are those of the draw. */
-static void on_begin(void* user, const rsx_dispatch* rsx, u32 prim)
-{
-    static int bad_location;
-    brr* r = (brr*)user;
-    brr_prog p;
-    (void)prim;
-    dump_decoded(r, "vertex", brr_vp_decode(&p, rsx->vp, rsx_dsp_vp_start(rsx), &brr_policy_default), &p);
+    static int bad_location, unmapped, bad[8]; /* one per BRR_DECODE_* code */
     /* Read raw: rsx_dsp_fragment_program reads locations 0 and 3 as local. */
-    const uint32_t v = rsx_dsp_reg(rsx, REG_SHADER_PROGRAM);
-    if (!v) return;
+    const uint32_t v = rsx_dsp_reg(rsx, REG_SHADER_PROGRAM), offset = v & ~3u;
+    if (!v) return 0;
     if ((v & 3u) - 1u > 1u) {
         warn_once(&bad_location,
                   "SHADER_PROGRAM names neither local nor main memory; the fragment program is not decoded");
+        return 0;
+    }
+    const uint32_t location = (v & 3u) == 2u ? RSX_RAW_LOCATION_MAIN : RSX_RAW_LOCATION_LOCAL;
+    const uint32_t wins[] = {256, 1024, 4096, 16384, 65536, brr_policy_default.fp_max_slots * 16u};
+    for (size_t i = 0; i < SDL_arraysize(wins); i++) {
+        const uint32_t win = (uint32_t)SDL_min((uint64_t)wins[i], 0x100000000ull - offset);
+        /* shortcut: a program whose window runs past the end of mapped memory is skipped; upgrade to page-sized
+         * windows when one shows up */
+        uint8_t* bytes = rsx_bytes(r, location, offset, win);
+        if (!bytes) {
+            warn_once(&unmapped, "a fragment program reaches unmapped guest memory and is not decoded");
+            return 0;
+        }
+        const int rc = brr_fp_decode(p, bytes, win, &brr_policy_default);
+        free(bytes);
+        if (!rc) return 1;
+        if (rc != BRR_DECODE_NEED_MORE) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "a fragment program is not decoded: %s", brr_prog_error(rc));
+            warn_once(&bad[(rc + 4) & 7], msg);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* Room for `count` elements of `size` bytes in a list that grows; 0 when memory runs out. */
+static int grow(void** list, uint32_t* cap, uint32_t count, size_t size)
+{
+    if (count <= *cap) return 1;
+    const uint32_t want = SDL_max(count, *cap * 2 + 16);
+    void* p = realloc(*list, want * size);
+    if (!p) return 0;
+    *list = p;
+    *cap = want;
+    return 1;
+}
+
+static void on_begin(void* user, const rsx_dispatch* rsx, u32 prim)
+{
+    vertex_list* v = &((brr*)user)->verts;
+    v->dropped = rsx->inline_dropped;
+    v->prim = prim;
+    v->source = VERTS_NONE;
+    v->nbatches = v->nimm = v->failed = 0;
+}
+
+/* A draw takes its vertices from one source: when the game mixes them, only the last one's count. */
+static vertex_list* vertices_from(brr* r, int source)
+{
+    vertex_list* v = &r->verts;
+    if (v->source != source) v->nbatches = v->nimm = 0;
+    v->source = source;
+    return v;
+}
+
+static void add_batch(brr* r, int source, uint32_t first, uint32_t count)
+{
+    vertex_list* v = vertices_from(r, source);
+    batch* last = v->nbatches ? &v->batches[v->nbatches - 1] : NULL;
+    if (last && last->first + last->count == first) {
+        last->count += count;
+    } else if (v->nbatches < BRR_MAX_VERTICES &&
+               grow((void**)&v->batches, &v->batch_cap, v->nbatches + 1, sizeof *v->batches)) {
+        v->batches[v->nbatches++] = (batch){first, count};
+    } else {
+        v->failed = 1;
+    }
+}
+
+static void on_draw_arrays(void* user, const rsx_dispatch* rsx, u32 first, u32 count)
+{
+    (void)rsx;
+    add_batch((brr*)user, VERTS_ARRAYS, first, count);
+}
+
+static void on_draw_index_array(void* user, const rsx_dispatch* rsx, u32 first, u32 count)
+{
+    (void)rsx;
+    add_batch((brr*)user, VERTS_INDEXED, first, count);
+}
+
+static void on_inline_array(void* user, const rsx_dispatch* rsx, const u8* data, u32 bytes)
+{
+    vertex_list* v = vertices_from((brr*)user, VERTS_INLINE);
+    (void)rsx;
+    v->inl = data; /* the dispatcher's own buffer, which stays until the next BEGIN */
+    v->inl_bytes = bytes;
+}
+
+/* An attribute's value for all vertices. brr_create gives each its reset value, (0, 0, 0, 1), so zeros are the game's:
+ * rsx_dsp_vertex_default takes them for registers never written. */
+static void attribute_value(const rsx_dispatch* rsx, uint32_t i, float out[4])
+{
+    memcpy(out, &rsx->regs[(0x1C00u + 16u * i) >> 2], 16);
+}
+
+static void on_immediate_vertex(void* user, const rsx_dispatch* rsx)
+{
+    vertex_list* v = vertices_from((brr*)user, VERTS_IMMEDIATE);
+    if (v->nimm == BRR_MAX_IMMEDIATE || !grow((void**)&v->imm, &v->imm_cap, v->nimm + 1, sizeof *v->imm)) {
+        v->failed = 1;
         return;
     }
-    dump_fp(r, (v & 3u) == 2u ? RSX_RAW_LOCATION_MAIN : RSX_RAW_LOCATION_LOCAL, v & ~3u);
+    for (u32 i = 0; i < 16; i++) attribute_value(rsx, i, v->imm[v->nimm][i]);
+    v->nimm++;
+}
+
+/* One vertex attribute of a draw: an array in guest memory or in the inline stream, or one value for all vertices. */
+typedef struct attribute {
+    uint32_t type, size, stride;
+    uint32_t frequency, modulo; /* frequency 0: one element a vertex, at (number + base) & wrap */
+    uint32_t base, wrap;
+    uint32_t location;
+    uint64_t at;         /* the address of element 0 */
+    const uint8_t* data; /* element `lo`; NULL when `value` stands for all */
+    uint32_t lo, hi;     /* the elements read */
+    float value[4];
+} attribute;
+
+/* A run of guest bytes several attributes share when they are interleaved. */
+typedef struct byte_run {
+    uint32_t location;
+    uint64_t lo, hi;
+    uint8_t* bytes;
+} byte_run;
+
+/* FREQUENCY_DIVIDER_OPERATION: an attribute with a divider repeats every `frequency` vertices (its bit set) or holds
+ * one element for `frequency` of them. Frequency 1 with its bit set is one element for the whole draw, as ps3recomp
+ * found in a game (rsx_vertex_formats.h); RPCS3 reads it as one a vertex. */
+static uint32_t element_of(const attribute* a, uint32_t vertex)
+{
+    if (!a->frequency) return (vertex + a->base) & a->wrap;
+    return a->modulo ? vertex % a->frequency : vertex / a->frequency;
+}
+
+/* Reads the guest memory of the arrays among the n attributes, for vertices lo to hi. The runs go to `runs`, at most
+ * one an attribute, to free. 0 when some of it can't be read. */
+static int fetch_arrays(brr* r, attribute* at, uint32_t n, uint32_t lo, uint32_t hi, byte_run* runs, uint32_t* nruns)
+{
+    static int unmapped;
+    for (uint32_t i = 0; i < n; i++) {
+        attribute* a = &at[i];
+        if (!a->type) continue;
+        if (!a->frequency) {
+            a->lo = element_of(a, lo);
+            a->hi = element_of(a, hi);
+            if (a->hi < a->lo || hi - lo > a->wrap) { /* the numbers wrap: any element may be read */
+                a->lo = 0;
+                a->hi = a->wrap;
+            }
+        } else {
+            a->lo = a->modulo ? 0 : lo / a->frequency;
+            a->hi = a->modulo ? SDL_min(hi, a->frequency - 1) : hi / a->frequency;
+        }
+        byte_run run = {a->location, a->at + (uint64_t)a->lo * a->stride,
+                        a->at + (uint64_t)a->hi * a->stride + brr_vertex_bytes(a->type, a->size), NULL};
+        for (uint32_t k = 0; k < *nruns;) {
+            if (runs[k].location != run.location || runs[k].lo > run.hi || run.lo > runs[k].hi) {
+                k++;
+                continue;
+            }
+            run.lo = SDL_min(run.lo, runs[k].lo);
+            run.hi = SDL_max(run.hi, runs[k].hi);
+            runs[k] = runs[--*nruns];
+            k = 0;
+        }
+        runs[(*nruns)++] = run;
+    }
+    for (uint32_t k = 0; k < *nruns; k++) {
+        /* shortcut: vertices spread over more than BRR_MAX_SPREAD are not drawn; read only the elements the indices
+         * name when a game has such a draw */
+        if (runs[k].hi - runs[k].lo <= BRR_MAX_SPREAD && runs[k].hi <= 0x100000000ull)
+            runs[k].bytes = rsx_bytes(r, runs[k].location, (uint32_t)runs[k].lo, (uint32_t)(runs[k].hi - runs[k].lo));
+        if (!runs[k].bytes) {
+            warn_once(&unmapped, "a draw's vertices reach unmapped guest memory or lie too far apart; it is skipped");
+            return 0;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t first = at[i].at + (uint64_t)at[i].lo * at[i].stride;
+        for (uint32_t k = 0; k < *nruns && at[i].type; k++)
+            if (runs[k].location == at[i].location && first >= runs[k].lo && first < runs[k].hi)
+                at[i].data = runs[k].bytes + (first - runs[k].lo);
+    }
+    return 1;
+}
+
+/* The draw's vertex numbers in order, and the points, lines or triangles they form as places in that order. */
+typedef struct vertex_order {
+    uint32_t* number; /* one for each vertex */
+    uint32_t* corner; /* the list */
+    uint32_t nvertices, ncorners;
+    uint32_t lo, hi; /* the least and the greatest number */
+} vertex_order;
+
+static int order_vertices(brr* r, const rsx_dispatch* rsx, const vertex_list* v, vertex_order* o)
+{
+    static int unmapped, too_many;
+    uint64_t total = v->source == VERTS_IMMEDIATE ? v->nimm : v->source == VERTS_INLINE ? v->ninline : 0;
+    for (uint32_t b = 0; b < v->nbatches; b++) total += v->batches[b].count;
+    if (total > BRR_MAX_VERTICES) warn_once(&too_many, "a draw of over 4 million vertices is not done; it is skipped");
+    if (!total || total > BRR_MAX_VERTICES) return 0;
+    const size_t max = brr_prim_max(v->prim, (size_t)total);
+    o->number = (uint32_t*)malloc((size_t)(total + max) * sizeof *o->number);
+    if (!o->number) return 0;
+    o->corner = o->number + total;
+    o->lo = 0xFFFFFFFFu;
+
+    if (v->source != VERTS_INDEXED) {
+        uint32_t n = 0;
+        if (v->source == VERTS_ARRAYS) {
+            for (uint32_t b = 0; b < v->nbatches; b++)
+                for (uint32_t i = 0; i < v->batches[b].count; i++) o->number[n++] = v->batches[b].first + i;
+        } else {
+            for (; n < total; n++) o->number[n] = n;
+        }
+        o->nvertices = n;
+        o->ncorners = (uint32_t)brr_prim_list(v->prim, 0, n, o->corner);
+    } else {
+        rsx_dsp_index_array ia;
+        rsx_dsp_get_index_array(rsx, &ia);
+        const uint32_t size = ia.is_u32 ? 4 : 2, stop = rsx_dsp_restart_index(rsx);
+        const int restart = rsx_dsp_restart_index_enabled(rsx, (int)ia.is_u32);
+        uint32_t n = 0, start = 0;
+        uint64_t lo = UINT64_MAX, hi = 0; /* read at once: a batch may be one index, and reading a tile costs */
+        for (uint32_t b = 0; b < v->nbatches; b++) {
+            const uint64_t at = ia.offset + (uint64_t)v->batches[b].first * size;
+            lo = SDL_min(lo, at);
+            hi = SDL_max(hi, at + (uint64_t)v->batches[b].count * size);
+        }
+        uint8_t* all = hi - lo <= BRR_MAX_SPREAD && hi <= 0x100000000ull
+                           ? rsx_bytes(r, ia.location, (uint32_t)lo, (uint32_t)(hi - lo)) : NULL;
+        if (!all) {
+            warn_once(&unmapped, "a draw's indices reach unmapped guest memory or lie too far apart; it is skipped");
+            return 0;
+        }
+        for (uint32_t b = 0; b < v->nbatches; b++) {
+            const uint8_t* p = all + (ia.offset + (uint64_t)v->batches[b].first * size - lo);
+            for (uint32_t i = 0; i < v->batches[b].count; i++) {
+                const uint32_t index = get_be(p + (size_t)i * size, size);
+                if (restart && index == stop) {
+                    o->ncorners += (uint32_t)brr_prim_list(v->prim, start, n - start, o->corner + o->ncorners);
+                    start = n;
+                } else {
+                    o->number[n++] = index;
+                }
+            }
+        }
+        free(all);
+        o->nvertices = n;
+        o->ncorners += (uint32_t)brr_prim_list(v->prim, start, n - start, o->corner + o->ncorners);
+    }
+    for (uint32_t i = 0; i < o->nvertices; i++) {
+        o->lo = SDL_min(o->lo, o->number[i]);
+        o->hi = SDL_max(o->hi, o->number[i]);
+    }
+    return o->ncorners != 0;
+}
+
+/* Room for a draw in the open command buffer: for its samplers, and for `bytes` of vertices and indices in the block
+ * that goes up before it; *offset is their place in r->geo. NULL when it can't be had. Nothing may submit between this
+ * and the draw. */
+static uint8_t* geometry(brr* r, uint32_t bytes, uint32_t nsampler, uint32_t* offset)
+{
+    bytes = (bytes + 15u) & ~15u;
+    if (r->geo_map && bytes > r->geo_size - r->geo_used) submit(r);
+    samplers(r, nsampler);
+    if (!r->geo_map) {
+        /* shortcut: a new pair of buffers for each submission; keep a ring of them when making them shows up in a
+         * profile */
+        r->geo_size = SDL_max(bytes, BRR_GEOMETRY_BYTES);
+        r->geo_used = 0;
+        const SDL_GPUTransferBufferCreateInfo ti = {SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, r->geo_size, 0};
+        /* SDL_gpu.h calls these two usages together invalid, but SDL 3.4.22 takes them, in its debug mode too, and
+         * both its drivers here join the two states; a newer SDL that refuses needs a second buffer. */
+        const SDL_GPUBufferCreateInfo bi = {SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_INDEX, r->geo_size, 0};
+        r->geo_up = SDL_CreateGPUTransferBuffer(r->dev, &ti);
+        r->geo = SDL_CreateGPUBuffer(r->dev, &bi);
+        /* The upload's command buffer comes first: without it, draws would read memory nothing was written to. */
+        r->geo_cmd = r->geo_up && r->geo ? SDL_AcquireGPUCommandBuffer(r->dev) : NULL;
+        r->geo_map = r->geo_cmd ? (uint8_t*)SDL_MapGPUTransferBuffer(r->dev, r->geo_up, false) : NULL;
+        if (!r->geo_map) {
+            fprintf(stderr, "[brr] vertex memory: %s\n", SDL_GetError());
+            if (r->geo_cmd) SDL_CancelGPUCommandBuffer(r->geo_cmd);
+            if (r->geo_up) SDL_ReleaseGPUTransferBuffer(r->dev, r->geo_up);
+            if (r->geo) SDL_ReleaseGPUBuffer(r->dev, r->geo);
+            r->geo_up = NULL;
+            r->geo = NULL;
+            return NULL;
+        }
+        r->cmd_bytes += 2ull * r->geo_size;
+    }
+    *offset = r->geo_used;
+    r->geo_used += bytes;
+    return r->geo_map + *offset;
+}
+
+/* The colour targets a draw writes, then its depth target or NULL. 0 when one can't be had. */
+static int bind_draw_targets(brr* r, const rsx_dsp_surface* s, const brr_surface_format* cf,
+                             const brr_surface_format* zf, uint32_t sw, uint32_t sh, target* out[5], uint32_t* ncolor)
+{
+    static int overlap;
+    /* Twice when one is missing: a target that was larger before keeps its size, so the next one over its old part
+     * drops it, and the second time it is made as large as it is now. */
+    for (int round = 0; round < 2; round++) {
+        uint32_t location[5], offset[5], n = 0, found = 0;
+        for (uint32_t i = 0; cf && i < 4; i++) {
+            if (!(s->color_target & (1u << i))) continue;
+            location[n] = s->color_location[i];
+            offset[n] = s->color_offset[i];
+            if (!surface_target(r, s, location[n], offset[n], s->color_pitch[i], cf, sw, sh)) return 0;
+            n++;
+        }
+        *ncolor = n;
+        if (zf) {
+            location[n] = s->zeta_location;
+            offset[n] = s->zeta_offset;
+            if (!surface_target(r, s, location[n], offset[n], s->zeta_pitch, zf, sw, sh)) return 0;
+            n++;
+        }
+        if (!n) return 0;
+        /* Looked up again: binding one target moves the others in the list, and drops those it overlaps. */
+        out[*ncolor] = NULL;
+        for (uint32_t i = 0; i < n; i++) {
+            out[i] = find_target(r, location[i], offset[i]);
+            for (uint32_t k = 0; k < i; k++)
+                if (out[k] == out[i]) out[i] = NULL;
+            found += out[i] != NULL;
+        }
+        if (found == n) return 1;
+    }
+    warn_once(&overlap, "a draw whose colour or depth surfaces overlap is not done; it is skipped");
+    return 0;
+}
+
+/* Where each of the vertex program's inputs comes from, lowest first; returns how many there are. */
+static uint32_t find_attributes(const rsx_dispatch* rsx, vertex_list* v, uint16_t inputs, attribute at[16])
+{
+    const uint32_t dividers = rsx_dsp_reg(rsx, REG_FREQUENCY_DIVIDER), base = rsx_dsp_vertex_data_base_offset(rsx);
+    const int arrays = v->source == VERTS_ARRAYS || v->source == VERTS_INDEXED;
+    static int type0;
+    uint32_t n = 0, stream = 0; /* bytes of one inline vertex so far */
+    for (uint32_t i = 0; i < 16; i++) {
+        attribute a;
+        rsx_dsp_vertex_attr va;
+        SDL_zero(a);
+        rsx_dsp_get_vertex_attr(rsx, i, &va);
+        const uint32_t bytes = brr_vertex_bytes(va.type, va.size);
+        if (!va.type && va.size && inputs >> i & 1u && v->source != VERTS_IMMEDIATE)
+            warn_once(&type0, "a vertex array of type 0 is not read; its attribute keeps one value for all vertices");
+        if (bytes && v->source != VERTS_IMMEDIATE) {
+            a.type = va.type;
+            a.size = va.size;
+            a.wrap = 0xFFFFFFFFu;
+        }
+        if (arrays) {
+            a.stride = va.stride;
+            a.location = va.location;
+            a.at = rsx_dsp_resolve_vertex_offset(base, va.offset);
+            a.modulo = dividers >> i & 1u;
+            a.frequency = va.frequency == 1 && !a.modulo ? 0 : va.frequency;
+            if (v->source == VERTS_INDEXED) {
+                a.base = rsx_dsp_vertex_data_base_index(rsx);
+                a.wrap = 0xFFFFFu;
+            }
+        } else if (a.type) {
+            a.data = v->inl + stream; /* the attributes the stream holds follow each other in each vertex */
+            stream += bytes;
+        }
+        attribute_value(rsx, i, a.value);
+        if (inputs >> i & 1u) at[n++] = a;
+    }
+    if (!arrays)
+        for (uint32_t i = 0; i < n; i++) at[i].stride = stream;
+    v->ninline = v->source == VERTS_INLINE && stream ? v->inl_bytes / stream : 0;
+    return n;
+}
+
+/* The draw's vertices as float4 for each input, and its indices, in the submission's block. */
+static int put_vertices(brr* r, const rsx_dispatch* rsx, uint16_t inputs, uint32_t nsampler, uint32_t* vertices,
+                        uint32_t* indices, uint32_t* nindices)
+{
+    vertex_list* v = &r->verts;
+    attribute at[16];
+    byte_run runs[16];
+    vertex_order o;
+    uint32_t nruns = 0;
+    SDL_zero(o);
+    const uint32_t n = find_attributes(rsx, v, inputs, at);
+    int ok = order_vertices(r, rsx, v, &o);
+    if (ok && (v->source == VERTS_ARRAYS || v->source == VERTS_INDEXED))
+        ok = fetch_arrays(r, at, n, o.lo, o.hi, runs, &nruns);
+    if (ok) {
+        const uint32_t vbytes = o.nvertices * n * 16, ibytes = o.ncorners * 4;
+        uint8_t* p = geometry(r, vbytes + ibytes, nsampler, vertices);
+        ok = p != NULL;
+        *indices = *vertices + vbytes;
+        *nindices = o.ncorners;
+        for (uint32_t a = 0, i = 0; ok && i < 16; i++) {
+            if (!(inputs >> i & 1u)) continue;
+            for (uint32_t k = 0; k < o.nvertices; k++) {
+                float f[4];
+                if (at[a].data) {
+                    const uint32_t e = element_of(&at[a], o.number[k]) - at[a].lo;
+                    brr_vertex_decode(at[a].type, at[a].size, at[a].data + (size_t)e * at[a].stride, f);
+                } else {
+                    memcpy(f, v->source == VERTS_IMMEDIATE ? v->imm[k][i] : at[a].value, sizeof f);
+                }
+                memcpy(p + ((size_t)k * n + a) * 16, f, sizeof f);
+            }
+            a++;
+        }
+        if (ok) memcpy(p + vbytes, o.corner, ibytes);
+    }
+    for (uint32_t i = 0; i < nruns; i++) free(runs[i].bytes);
+    free(o.number);
+    return ok;
+}
+
+/* What the fragment program's text depends on. */
+static void shader_key(brr_hlsl_key* k, const rsx_dispatch* rsx, uint32_t ncolor)
+{
+    /* shortcut: every texture unit is 2D and white until textures are done (docs/plan.md, step 4) */
+    SDL_zerop(k);
+    k->control = (uint8_t)(rsx_dsp_shader_control(rsx) & BRR_FS_CONTROL_MASK);
+    k->ncolor = (uint8_t)ncolor;
+    k->two_side = rsx_dsp_reg(rsx, REG_TWO_SIDE_LIGHT) & 1u;
+    k->fog_mode = (uint16_t)rsx_dsp_reg(rsx, REG_FOG_MODE);
+    for (uint32_t i = 0; i < 10; i++)
+        k->texcoord_2d |= (uint16_t)((rsx_dsp_reg(rsx, REG_TEX_COORD_CONTROL + 4 * i) & 1u) << i);
+}
+
+static void bind_white(brr* r, SDL_GPURenderPass* pass, const brr_shader* sh, int vertex)
+{
+    static int white;
+    SDL_GPUTextureSamplerBinding b[16];
+    if (sh->nsampler) warn_once(&white, "textures are not done yet; each one reads as white");
+    for (uint32_t i = 0; i < sh->nsampler; i++) b[i] = (SDL_GPUTextureSamplerBinding){r->white, r->nearest};
+    if (sh->nsampler && vertex) SDL_BindGPUVertexSamplers(pass, 0, b, sh->nsampler);
+    else if (sh->nsampler) SDL_BindGPUFragmentSamplers(pass, 0, b, sh->nsampler);
+}
+
+/* shortcut: a render pass for each draw; keep one open while the targets stay the same when draws are measured
+ * (docs/plan.md, step 5) */
+static void draw(brr* r, const rsx_dispatch* rsx, const brr_prog* vp, const brr_prog* fp)
+{
+    static int no_format, no_depth;
+    rsx_dsp_surface s;
+    uint32_t sw, sh, ncolor, vertices, indices, nindices;
+    brr_pipeline_key key;
+    SDL_zero(key);
+    key.corners = brr_prim_corners(r->verts.prim);
+    take_surface(rsx, &s);
+    if (!key.corners || !surface_swizzle(rsx, &s, &sw, &sh) || !zs_init(r)) return;
+
+    brr_draw_state_get(&key.state, rsx, key.corners == 3);
+    SDL_GPUDepthStencilState* zs = &key.state.zs;
+    uint32_t written = 0; /* colour channels of any target */
+    for (uint32_t i = 0; i < 4; i++) written |= key.state.blend[i].color_write_mask;
+    const brr_surface_format *cf = NULL, *zf = NULL;
+    if (s.color_target & 0xFu && written) {
+        cf = brr_color_format(s.color_format);
+        if (!cf || cf->rsx == 9) { /* B8 takes the blue output, and its texture holds red */
+            warn_once(&no_format, "a draw to a B8 or G8B8 surface is not done yet; it is skipped");
+            return;
+        }
+    }
+    if (zs->enable_depth_test || zs->enable_stencil_test) {
+        zf = brr_zeta_format(s.depth_format, (rsx_dsp_reg(rsx, REG_CONTROL0) >> 12) & 1u, r->no_d24s8);
+        if (zf && zf->zeta == 4) { /* its texture holds the guest's bits, not depths */
+            warn_once(&no_depth, "a draw to a 24-bit float depth surface is not done yet; it is skipped");
+            return;
+        }
+    }
+    /* What a test that is off holds makes no difference, and must not make another pipeline. */
+    if (!zf || !zs->enable_depth_test) {
+        zs->enable_depth_test = zs->enable_depth_write = false;
+        zs->compare_op = SDL_GPU_COMPAREOP_INVALID;
+    }
+    if (!zf || !has_stencil(zf->sdl) || !zs->enable_stencil_test) {
+        zs->enable_stencil_test = false;
+        zs->compare_mask = zs->write_mask = 0;
+        SDL_zero(zs->front_stencil_state);
+        SDL_zero(zs->back_stencil_state);
+    }
+    if (zf && (zf->sdl == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT || zf->sdl == SDL_GPU_TEXTUREFORMAT_D16_UNORM))
+        key.state.raster.depth_bias_constant_factor *= r->bias_unit;
+
+    target* t[5];
+    if (!bind_draw_targets(r, &s, cf, zf, sw, sh, t, &ncolor)) return;
+    target* z = zf ? t[ncolor] : NULL;
+    uint32_t w = z ? z->width : 0xFFFFFFFFu, h = z ? z->height : 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < ncolor; i++) {
+        w = SDL_min(w, t[i]->width);
+        h = SDL_min(h, t[i]->height);
+    }
+    brr_draw_view view;
+    brr_draw_view_get(&view, rsx, &s, w, h);
+    if (view.x1 <= view.x0 || view.y1 <= view.y0 || (view.cull_all && key.corners == 3)) return;
+
+    brr_hlsl_key hk;
+    shader_key(&hk, rsx, ncolor);
+    if (!r->pipelines) r->pipelines = brr_pipelines_open(r->dev);
+    if (!r->pipelines) return;
+    brr_pipelines_trim(r->pipelines);
+    key.vs = brr_shader_get(r->pipelines, vp, &hk);
+    key.fs = brr_shader_get(r->pipelines, fp, &hk);
+    if (!key.vs || !key.fs || !key.vs->gpu || !key.fs->gpu) return;
+    for (uint32_t i = 0; i < 4; i++) {
+        if (i < ncolor) key.color[i] = t[i]->fmt->sdl;
+        else SDL_zero(key.state.blend[i]);
+    }
+    key.ncolor = ncolor;
+    key.zeta = z ? z->fmt->sdl : SDL_GPU_TEXTUREFORMAT_INVALID;
+    if (!r->white) {
+        r->white = new_texture(r, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 1, 1);
+        if (!r->white) return;
+        clear_texture(r, r->white, (SDL_FColor){1, 1, 1, 1});
+    }
+    if (!put_vertices(r, rsx, key.vs->inputs, key.vs->nsampler + key.fs->nsampler, &vertices, &indices, &nindices) ||
+        !cmd(r))
+        return;
+    /* After the vertices: SDL frees dropped pipelines when something is submitted, and a draw without vertices never
+     * leads to that. */
+    SDL_GPUGraphicsPipeline* pipeline = brr_pipeline_get(r->pipelines, &key);
+    if (!pipeline) return;
+
+    float inline_const[BRR_HLSL_FS_CONSTS][4] = {{0}};
+    for (uint32_t i = 0, k = 0; i < fp->nslots && k < BRR_HLSL_FS_CONSTS; i++)
+        if (fp->is_data[i]) memcpy(inline_const[k++], fp->words[i], 16);
+    SDL_PushGPUVertexUniformData(cmd(r), 0, &view.vs, sizeof view.vs);
+    SDL_PushGPUFragmentUniformData(cmd(r), 0, &view.fs, sizeof view.fs);
+    for (uint32_t i = 1; i < key.vs->nuniform; i++)
+        SDL_PushGPUVertexUniformData(cmd(r), i, rsx->constants[(i - 1) * BRR_HLSL_CBUF], BRR_HLSL_CBUF * 16);
+    for (uint32_t i = 1; i < key.fs->nuniform; i++)
+        SDL_PushGPUFragmentUniformData(cmd(r), i, inline_const[(i - 1) * BRR_HLSL_CBUF], BRR_HLSL_CBUF * 16);
+
+    SDL_GPUColorTargetInfo ct[4];
+    SDL_GPUDepthStencilTargetInfo dt;
+    SDL_zeroa(ct);
+    SDL_zero(dt);
+    for (uint32_t i = 0; i < ncolor; i++) {
+        ct[i].texture = t[i]->tex;
+        ct[i].load_op = SDL_GPU_LOADOP_LOAD;
+    }
+    dt.texture = z ? z->tex : NULL;
+    dt.load_op = dt.stencil_load_op = SDL_GPU_LOADOP_LOAD;
+    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd(r), ct, ncolor, z ? &dt : NULL);
+    if (!pass) return;
+    SDL_BindGPUGraphicsPipeline(pass, pipeline);
+    const SDL_GPUViewport vp_host = {0, 0, (float)w, (float)h, view.min_depth, view.max_depth};
+    const SDL_Rect scissor = {(int)view.x0, (int)view.y0, (int)(view.x1 - view.x0), (int)(view.y1 - view.y0)};
+    SDL_SetGPUViewport(pass, &vp_host);
+    SDL_SetGPUScissor(pass, &scissor);
+    SDL_SetGPUBlendConstants(pass, view.blend_constant);
+    SDL_SetGPUStencilReference(pass, view.stencil_ref);
+    if (key.vs->inputs) SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){r->geo, vertices}, 1);
+    SDL_BindGPUIndexBuffer(pass, &(SDL_GPUBufferBinding){r->geo, indices}, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+    bind_white(r, pass, key.vs, 1);
+    bind_white(r, pass, key.fs, 0);
+    SDL_DrawGPUIndexedPrimitives(pass, nindices, 1, 0, 0, 0);
+    SDL_EndGPURenderPass(pass);
+
+    for (uint32_t i = 0; i < ncolor; i++)
+        if (key.state.blend[i].color_write_mask) mark_drawn(t[i], view.x0, view.y0, view.x1, view.y1);
+    if (z && (zs->enable_depth_write || (zs->enable_stencil_test && zs->write_mask)))
+        mark_drawn(z, view.x0, view.y0, view.x1, view.y1);
+    spent(r, BRR_DRAW_BYTES);
+}
+
+/* At VERTEX_BEGIN_END(0), and earlier for batches that a method would change (ends_batches): the state is the draw's,
+ * and its vertices have all arrived.
+ * shortcut: both programs are decoded again at each draw, 11 us for 40 instructions each; keep the decoded ones when
+ * draws are measured (docs/plan.md, step 5) */
+static void on_end(void* user, const rsx_dispatch* rsx)
+{
+    static int bad[8], failed; /* one per BRR_DECODE_* code */
+    brr* r = (brr*)user;
+    brr_prog vp, fp;
+    SDL_zero(fp);
+    const int rc = brr_vp_decode(&vp, rsx->vp, rsx_dsp_vp_start(rsx), &brr_policy_default);
+    if (rc) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "a vertex program is not decoded: %s", brr_prog_error(rc));
+        warn_once(&bad[(rc + 4) & 7], msg);
+    } else if (r->dump) {
+        dump_one(r, "vertex", &vp);
+    }
+    const int have_fp = fetch_fp(r, rsx, &fp);
+    if (have_fp && r->dump) dump_one(r, "fragment", &fp);
+    /* The dispatcher drops an inline stream over 64 KiB, but passes on what follows, from the middle of a vertex. */
+    if (r->verts.failed || rsx->inline_dropped != r->verts.dropped)
+        warn_once(&failed, "a draw has too many vertices, or memory ran out; it is skipped");
+    else if (!rc && have_fp && r->verts.source) draw(r, rsx, &vp, &fp);
+    r->verts.source = VERTS_NONE; /* the dispatcher reports an end with no begin too: nothing is drawn twice */
+    if (!rc) brr_prog_free(&vp);
+    if (have_fp) brr_prog_free(&fp);
 }
 
 /* ---- hooks --------------------------------------------------------------------------------------------------- */
+
+/* Whether a method changes what the batches waiting for END were given with: the vertex base offset, the base index,
+ * the arrays' offsets and the vertex program's constants may change between two batches of one BEGIN/END (RPCS3 cuts
+ * the draw at the same ones, draw_call.inc.h). */
+static int ends_batches(const brr* r, uint32_t m, uint32_t arg)
+{
+    if (!r->rsx->in_begin_end || (r->verts.source != VERTS_ARRAYS && r->verts.source != VERTS_INDEXED)) return 0;
+    if (m >= 0x1F00u && m < 0x1F80u) return 1;
+    return (m == 0x1738u || m == 0x173Cu || (m >= 0x1680u && m < 0x16C0u)) && rsx_dsp_reg(r->rsx, m) != arg;
+}
 
 static void hook_method(void* user, uint32_t method, uint32_t arg)
 {
@@ -1930,6 +2626,7 @@ static void hook_method(void* user, uint32_t method, uint32_t arg)
         if (!r->bound[sub])
             warn_once(&unknown, "a SET_OBJECT names an object the renderer does not know; its methods are ignored");
     } else if (r->bound[sub] == OBJ_NV4097) {
+        if (ends_batches(r, m, arg)) on_end(r, r->rsx);
         rsx_dispatch_method(r->rsx, m, arg);
     } else if (r->bound[sub] == OBJ_NV0039 && m < sizeof r->nv0039) {
         r->nv0039[m >> 2] = arg;
@@ -2058,8 +2755,25 @@ static void seed_reset_state(rsx_dispatch* rsx)
         {REG_SURFACE_FORMAT, 0x121u},  {REG_PITCH_A, 0x40u},          {REG_PITCH_B, 0x40u},
         {REG_PITCH_Z, 0x40u},          {REG_PITCH_C, 0x40u},          {REG_PITCH_D, 0x40u},
         {REG_COLOR_TARGET, 0x1u},      {REG_SCISSOR_H, 0x10000000u}, {REG_SCISSOR_V, 0x10000000u},
+        /* Blending: one, zero, add. */
+        {0x0314u, 0x00010001u},        {0x0320u, 0x80068006u},
+        /* Stencil, front then back: always, masks all on, keep. */
+        {0x032Cu, 0xFFu},              {0x0330u, 0x207u},             {0x0338u, 0xFFu},
+        {0x033Cu, 0x1E00u},            {0x0340u, 0x1E00u},            {0x0344u, 0x1E00u},
+        {0x034Cu, 0xFFu},              {0x0350u, 0x207u},             {0x0358u, 0xFFu},
+        {0x035Cu, 0x1E00u},            {0x0360u, 0x1E00u},            {0x0364u, 0x1E00u},
+        /* CLIP_MAX 1.0; depth LESS with writes on; the viewport's rectangle at its largest; cull back faces. */
+        {0x0398u, 0x3F800000u},        {0x0A6Cu, 0x201u},             {0x0A70u, 1u},
+        {0x0A00u, 0x10000000u},        {0x0A04u, 0x10000000u},        {0x1830u, 0x405u},
+        /* VIEWPORT_TRANSLATE and VIEWPORT_SCALE: 2048, 2048, 0.5, 0. */
+        {0x0A20u, 0x45000000u},        {0x0A24u, 0x45000000u},        {0x0A28u, 0x3F000000u},
+        {0x0A30u, 0x45000000u},        {0x0A34u, 0x45000000u},        {0x0A38u, 0x3F000000u},
+        {REG_FOG_MODE, 0x800u},        {0x1DB0u, 0xFFFFFFFFu}, /* RESTART_INDEX */
+        {0x1D88u, 0x1000u}, /* SHADER_WINDOW: the origin at the bottom, height 0 */
     };
     for (size_t i = 0; i < SDL_arraysize(seeds); i++) rsx->regs[seeds[i][0] >> 2] = seeds[i][1];
+    /* VTX_ATTR_4F: (0, 0, 0, 1) for each attribute. */
+    for (u32 i = 0; i < 16; i++) rsx->regs[(0x1C00u + i * 16u + 12u) >> 2] = 0x3F800000u;
 }
 
 brr* brr_create(const brr_desc* desc)
@@ -2078,8 +2792,14 @@ brr* brr_create(const brr_desc* desc)
     SDL_zero(sink);
     sink.user = r;
     sink.clear = on_clear;
+    sink.begin = on_begin;
+    sink.end = on_end;
+    sink.draw_arrays = on_draw_arrays;
+    sink.draw_index_array = on_draw_index_array;
+    sink.inline_array = on_inline_array;
+    sink.immediate_vertex = on_immediate_vertex;
     const char* dump = SDL_getenv("BRR_SHADER_DUMP");
-    if (dump && *dump && strcmp(dump, "0")) sink.begin = on_begin;
+    r->dump = dump && *dump && strcmp(dump, "0");
     rsx_dispatch_init(r->rsx, &sink);
     seed_reset_state(r->rsx);
     for (uint32_t i = 0; i < 8; i++) r->bound[i] = object_of(libgcm_objects[i]);
@@ -2146,6 +2866,10 @@ void brr_destroy(brr* r)
             free(r->targets[i].lin);
         }
         if (r->front) SDL_ReleaseGPUTexture(r->dev, r->front);
+        if (r->white) SDL_ReleaseGPUTexture(r->dev, r->white);
+        upload_geometry(r); /* frees its block */
+        if (r->budget_fence) SDL_ReleaseGPUFence(r->dev, r->budget_fence);
+        brr_pipelines_close(r->pipelines);
         for (uint32_t i = 0; i < BRR_MAX_PAINT; i++)
             if (r->paint[i]) SDL_ReleaseGPUTexture(r->dev, r->paint[i]);
         for (uint32_t i = 0; i < ZS_FORMATS; i++)
@@ -2161,6 +2885,8 @@ void brr_destroy(brr* r)
     if (r->win) SDL_DestroyWindow(r->win);
     if (r->sdl_video) SDL_QuitSubSystem(SDL_INIT_VIDEO);
     brr_capture_close(r->cap);
+    free(r->verts.batches);
+    free(r->verts.imm);
     if (r->lock) SDL_DestroyMutex(r->lock);
     free(r->rsx);
     free(r);
@@ -2187,6 +2913,7 @@ void brr_present(brr* r)
     }
     SDL_GPUTexture* sw = NULL;
     Uint32 sw_w = 0, sw_h = 0;
+    samplers(r, 1); /* the blit's: the window's texture belongs to the command buffer it is had with */
     if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd(r), r->win, &sw, &sw_w, &sw_h) || !sw) {
         submit(r); /* minimised: nothing to draw into */
         return;

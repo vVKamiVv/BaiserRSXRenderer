@@ -69,8 +69,10 @@ static const char k_varyings[] =
     "struct V {\n  float4 pos : SV_Position;\n"
 #define VARYING(n) "  [[vk::location(" #n ")]] float4 t" #n " : TEXCOORD" #n ";\n"
     VARYING(0) VARYING(1) VARYING(2) VARYING(3) VARYING(4) VARYING(5) VARYING(6) VARYING(7) VARYING(8) VARYING(9)
-    VARYING(10) VARYING(11) VARYING(12) VARYING(13) VARYING(14)
-    "};\n";
+    VARYING(10) VARYING(11) VARYING(12) VARYING(13) VARYING(14);
+/* Vulkan leaves a point's size undefined unless the vertex shader writes it (SDL_gpu.h); Direct3D 12's points are one
+ * pixel. */
+static const char k_point_size[] = "#ifdef __spirv__\n  [[vk::builtin(\"PointSize\")]] float size : PSIZE;\n#endif\n";
 /* t0-t14 are COL0, COL1, BFC0, BFC1, FOGC and TEX0-TEX9. This is the o[] each one comes from (RPCS3
  * GLVertexProgram.cpp, which reads TEX9 from o[6]). */
 static const uint8_t k_vary_out[15] = {1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 6};
@@ -660,7 +662,7 @@ static void put_vertex(em* e, brr_hlsl* out)
             o -= 2;
         put(e, "v.t%u = o%u;\n", (unsigned)i, (unsigned)o);
     }
-    put(e, "return v;\n}\n");
+    put(e, "#ifdef __spirv__\nv.size = 1.0;\n#endif\nreturn v;\n}\n");
 }
 
 /* FOGC = (the fog coordinate, the fog factor, 0, 0), with the constants RPCS3 uses; no other source gives them. */
@@ -784,7 +786,7 @@ int brr_hlsl_emit(brr_hlsl* out, const brr_prog* p, const brr_hlsl_key* key, con
     e.pol = policy;
     e.r = p->temps;
     e.h = p->halves;
-    put(&e, "%s", k_varyings);
+    put(&e, "%s%s};\n", k_varyings, p->stage == BRR_VERTEX ? k_point_size : "");
     if (p->stage == BRR_VERTEX)
         put_vertex(&e, out);
     else
