@@ -7,10 +7,12 @@
 
 struct brr_capture {
     FILE* f;
+    int failed; /* a write came up short: anything written after it would land inside the broken record */
+    uint8_t stage[65536];
 };
 
 /* Capture files are little-endian; so is every host the renderer runs on (x86-64, ARM64). */
-static void put32(FILE* f, uint32_t v) { fwrite(&v, 4, 1, f); }
+static int put32(FILE* f, uint32_t v) { return fwrite(&v, 4, 1, f) == 1; }
 
 brr_capture* brr_capture_open(const char* path)
 {
@@ -19,8 +21,11 @@ brr_capture* brr_capture_open(const char* path)
     brr_capture* c = (brr_capture*)calloc(1, sizeof *c);
     if (!c) { fclose(f); return NULL; }
     c->f = f;
-    put32(f, BRR_CAPTURE_MAGIC);
-    put32(f, BRR_CAPTURE_VERSION);
+    if (!put32(f, BRR_CAPTURE_MAGIC) || !put32(f, BRR_CAPTURE_VERSION)) {
+        fclose(f);
+        free(c);
+        return NULL;
+    }
     return c;
 }
 
@@ -28,12 +33,28 @@ void brr_capture_write(brr_capture* c, uint32_t type, const uint32_t* words, uin
                        uint32_t nbytes)
 {
     static const uint8_t zero[3] = {0, 0, 0};
-    put32(c->f, type);
-    put32(c->f, nwords);
-    put32(c->f, nbytes);
-    if (nwords) fwrite(words, 4, nwords, c->f);
-    if (nbytes) fwrite(bytes, 1, nbytes, c->f);
-    if (nbytes & 3) fwrite(zero, 1, 4 - (nbytes & 3), c->f);
+    if (c->failed) return;
+    int ok = put32(c->f, type) && put32(c->f, nwords) && put32(c->f, nbytes);
+    if (ok && nwords) ok = fwrite(words, 4, nwords, c->f) == nwords;
+    /* `bytes` may be demand-paged guest memory, e.g. VirtualAlloc(MEM_RESERVE) pages that a user-mode exception
+     * handler commits on Windows. fwrite can pass a large buffer straight to a kernel write, which fails on an
+     * uncommitted page without running that handler. Copying through committed memory takes the faults in user mode. */
+    const uint8_t* src = (const uint8_t*)bytes;
+    for (uint32_t at = 0; ok && at < nbytes;) {
+        const uint32_t left = nbytes - at;
+        const uint32_t chunk = left < sizeof c->stage ? left : (uint32_t)sizeof c->stage;
+        memcpy(c->stage, src + at, chunk);
+        ok = fwrite(c->stage, 1, chunk, c->f) == chunk;
+        at += chunk;
+    }
+    if (ok && (nbytes & 3)) {
+        const uint32_t pad = 4 - (nbytes & 3);
+        ok = fwrite(zero, 1, pad, c->f) == pad;
+    }
+    if (!ok) {
+        c->failed = 1;
+        fprintf(stderr, "[brr] capture write failed; stopping capture\n");
+    }
 }
 
 void brr_capture_close(brr_capture* c)

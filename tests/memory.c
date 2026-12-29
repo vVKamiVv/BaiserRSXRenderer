@@ -16,6 +16,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+/* windows.h defines these as empty macros, which would erase variables of the same name. */
+#undef far
+#undef near
+#endif
+
 #define MEM_SIZE 0x100000u
 #define LOCAL RSX_RAW_LOCATION_LOCAL
 #define MAIN  RSX_RAW_LOCATION_MAIN
@@ -1611,6 +1619,107 @@ static void test_tiled_capture(void)
     CHECK(!missing, "%u bytes of the tiled target are not in the capture", missing);
 }
 
+/* ---- captures of demand-paged guest memory ------------------------------------------------------------------ */
+
+#define DP_PAGE 65536u
+#define DP_SIZE (4u * DP_PAGE)
+
+/* Never 0, so it differs from a page that was never written, and different in each 64 KiB, so that chunks written in
+ * the wrong order show. */
+static uint8_t dp_pattern(uint32_t i) { return (uint8_t)((i * 31u + (i >> 16) * 2u + 7u) | 1u); }
+
+/* The method record right after the memory record is what a short memory record would swallow. */
+static int dp_write(const char* path, const uint8_t* bytes)
+{
+    const uint32_t memory_words[2] = {MAIN, 0}, method_words[2] = {0x1D94u, 0xF0u};
+    brr_capture* c = brr_capture_open(path);
+    CHECK(c != NULL, "cannot create %s", path);
+    if (!c) return 0;
+    brr_capture_write(c, BRR_REC_MEMORY, memory_words, 2, bytes, DP_SIZE);
+    brr_capture_write(c, BRR_REC_METHOD, method_words, 2, NULL, 0);
+    brr_capture_close(c);
+    return 1;
+}
+
+/* The first `patterned` bytes of the memory record hold the pattern, the rest 0. */
+static void dp_check(const char* path, uint32_t patterned)
+{
+    brr_capture_reader rd;
+    brr_capture_record rec = {0};
+    const int opened = brr_capture_read_open(&rd, path) == 0;
+    CHECK(opened, "no capture at %s", path);
+    if (!opened) {
+        remove(path);
+        return;
+    }
+    const int memory_ok = brr_capture_next(&rd, &rec) == 1 && rec.type == BRR_REC_MEMORY && rec.nwords == 2 &&
+                          rec.words[0] == MAIN && rec.words[1] == 0 && rec.nbytes == DP_SIZE;
+    CHECK(memory_ok, "the first record is not the memory record written");
+    if (memory_ok) {
+        uint32_t wrong = 0;
+        for (uint32_t i = 0; i < DP_SIZE; i++) wrong += rec.bytes[i] != (i < patterned ? dp_pattern(i) : 0);
+        CHECK(!wrong, "%u bytes of the memory record are not the bytes written", wrong);
+    }
+    const int method_ok = brr_capture_next(&rd, &rec) == 1 && rec.type == BRR_REC_METHOD && rec.nwords == 2 &&
+                          rec.words[0] == 0x1D94u && rec.words[1] == 0xF0u && rec.nbytes == 0;
+    CHECK(method_ok, "the second record is not the method record written");
+    CHECK(brr_capture_next(&rd, &rec) == 0, "the capture does not end after its second record");
+    brr_capture_read_close(&rd);
+    remove(path);
+}
+
+#ifdef _WIN32
+static uint8_t* g_dp_base; /* the reserved range dp_commit commits on demand */
+static size_t g_dp_size;
+
+static LONG CALLBACK dp_commit(EXCEPTION_POINTERS* info)
+{
+    const EXCEPTION_RECORD* e = info->ExceptionRecord;
+    if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t at = (uintptr_t)e->ExceptionInformation[1], base = (uintptr_t)g_dp_base;
+    if (at < base || at - base >= g_dp_size) return EXCEPTION_CONTINUE_SEARCH;
+    void* page = (void*)(at & ~(uintptr_t)(DP_PAGE - 1u));
+    return VirtualAlloc(page, DP_PAGE, MEM_COMMIT, PAGE_READWRITE) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                   : EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+/* A host may commit guest memory only when a user-mode exception handler sees it touched. Such pages are captured
+ * whole, as zeros if nothing touched them before, and the next record follows intact. */
+static void test_capture_demand_paged(void)
+{
+    const char* path = "brr_memory_test_demand_paged.brrc";
+#ifdef _WIN32
+    uint8_t* base = (uint8_t*)VirtualAlloc(NULL, DP_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(base != NULL, "cannot reserve %u bytes", DP_SIZE);
+    if (!base) return;
+    g_dp_base = base;
+    g_dp_size = DP_SIZE;
+    void* handler = AddVectoredExceptionHandler(1, dp_commit);
+    CHECK(handler != NULL, "cannot install the exception handler");
+    int written = 0;
+    if (handler) {
+        /* Only the first page is touched: the capture itself has to fault in the others. */
+        for (uint32_t i = 0; i < 4096; i++) base[i] = dp_pattern(i);
+        written = dp_write(path, base);
+        RemoveVectoredExceptionHandler(handler);
+    }
+    g_dp_base = NULL;
+    g_dp_size = 0;
+    VirtualFree(base, 0, MEM_RELEASE);
+    if (written) dp_check(path, 4096);
+#else
+    /* No demand paging here, but the record still spans several of the writer's chunks. */
+    uint8_t* bytes = (uint8_t*)malloc(DP_SIZE);
+    CHECK(bytes != NULL, "cannot allocate %u bytes", DP_SIZE);
+    if (!bytes) return;
+    for (uint32_t i = 0; i < DP_SIZE; i++) bytes[i] = dp_pattern(i);
+    const int written = dp_write(path, bytes);
+    free(bytes);
+    if (written) dp_check(path, DP_SIZE);
+#endif
+}
+
 int main(void)
 {
     test_layouts();
@@ -1652,6 +1761,7 @@ int main(void)
     test_tiles_refused();
     test_tiled_nv0039();
     test_tiled_capture();
+    test_capture_demand_paged();
     if (g_failures) {
         fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
