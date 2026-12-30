@@ -19,7 +19,7 @@
  * OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  * The walker keeps the FIFO itself: get/put, JUMP/CALL/RET, the semaphores and labels, flip status. The renderer gets:
- * - every method the walker decodes, in FIFO order (NV406E semaphore words excepted: those arrive as `sync`);
+ * - every method the walker decodes, in FIFO order (NV406E semaphore words excepted: a release arrives as `sync`);
  * - flips, display-buffer changes and tile bindings;
  * - a call before each guest-visible write that the game may order against GPU output (`sync`);
  * - the CPU copies the walker makes in RSX memory on the game's behalf, and SPU writes into guest memory.
@@ -43,7 +43,7 @@ extern "C" {
 
 /* `sync` sites: the write that follows the call. */
 #define RSX_RAW_SYNC_SEMAPHORE_RELEASE 1 /* NV406E SEMAPHORE_RELEASE; arg = the label's offset           */
-#define RSX_RAW_SYNC_BACKEND_RELEASE   2 /* NV4097 0x1D6C/0x1D70/0x1D74 semaphores; arg = the method   */
+#define RSX_RAW_SYNC_BACKEND_RELEASE   2 /* NV4097 0x1D70/0x1D74 semaphore release; arg = the method   */
 #define RSX_RAW_SYNC_NOTIFY            3 /* NV4097 NOTIFY 0x0104; arg = its data word                   */
 #define RSX_RAW_SYNC_REPORT            4 /* NV4097 GET_REPORT 0x1800; arg = its data word               */
 #define RSX_RAW_SYNC_REFERENCE         5 /* NV406E SET_REFERENCE 0x0050 (published later); arg = value  */
@@ -76,7 +76,7 @@ typedef struct rsx_raw_hooks {
                         uint32_t rows);
     /* An SPU DMA PUT landed at [ea, ea + size). */
     void (*guest_wrote_ea)(void* user, uint32_t ea, uint32_t size);
-    /* The walker stopped this pass: caught up, parked, waiting, or at a flip. */
+    /* The walker stopped this pass: caught up, parked, waiting, or at a flip. `why` is 0 for now. */
     void (*idle)(void* user, uint32_t why);
     /* cellGcmSetTile, cellGcmBindTile, cellGcmUnbindTile, and the replay of bound tiles when the table is set: tile
      * `index` (0-14) now covers [offset, offset + size) at `location`, `pitch` bytes a row, from bank `bank` (0-3).

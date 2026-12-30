@@ -4,9 +4,10 @@
  *
  * A file is a header (BRR_CAPTURE_MAGIC, BRR_CAPTURE_VERSION) followed by records, all little-endian:
  *   u32 type, u32 nwords, u32 nbytes, u32 words[nwords], u8 bytes[nbytes], padding to a multiple of 4.
- * Each hook call is one record, written when the call returns; the guest memory the renderer read during the call
- * is written before it, as BRR_REC_MEMORY records. Replaying the records in order therefore makes every read find
- * the bytes it found when the capture was made.
+ * Each hook call is one record, written when the call returns; the guest memory the renderer read during the call is
+ * written before it, as BRR_REC_MEMORY records. Replaying the records in order therefore makes every read find the
+ * bytes it found when the capture was made. A flip or a tile change from another thread is queued, and recorded when
+ * the render thread takes it.
  */
 #ifndef BRR_CAPTURE_H
 #define BRR_CAPTURE_H

@@ -9,8 +9,9 @@
 /* The one place each default lives, beside the sources it follows and the readings it sets aside. Each field is
  * coded in the decoder of its stage and pinned by tests/program_*.c. */
 const brr_policy brr_policy_default = {
-    .fp_data_slot = BRR_SLOT_TYPE2_ALU,  /* RPCS3 ProgramStateCache.cpp (NOP case "verified on real hardware"), cgcomp
-                                            compilerfp.cpp; alternatives NOFENCE, READ, TYPE2_ANY */
+    .fp_data_slot = BRR_SLOT_TYPE2_ALU,  /* RPCS3 ProgramStateCache.cpp, FPToCFG.cpp (NOP case,
+                                            verified on real hardware), cgcomp compilerfp.cpp;
+                                            alternatives NOFENCE, READ, TYPE2_ANY */
     .fp_branch_base = BRR_BASE_START,    /* Mesa nvfx_fragprog.c and cgcomp count from slot 0; RPCS3's start finder
                                             skips leading NOPs */
     .fp_cc_select = 1,                   /* current Mesa, cgcomp, RPCS3 RSXFragmentProgram.h; old Mesa put abs at

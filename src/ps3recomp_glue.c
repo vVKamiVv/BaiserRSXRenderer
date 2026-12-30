@@ -3,8 +3,8 @@
  * The renderer as a ps3recomp backend: the entry points that ps3recomp's project template (templates/project/main.cpp)
  * and host harness (runtime/host/host_posix.c) call once this repository's patches/ps3recomp are applied.
  *
- * Built only together with ps3recomp (the baiser_rsx_ps3recomp target). It reaches ps3recomp through the four
- * symbols declared below, so it needs none of ps3recomp's headers.
+ * Built only together with ps3recomp (the baiser_rsx_ps3recomp target). It reaches ps3recomp through the
+ * symbols declared below and rsx_raw_hooks_set, so it needs none of ps3recomp's headers.
  *
  * BRR_HEADLESS=1 runs without a window: flips then only fill the frame brr_backend_readback_center reads.
  */

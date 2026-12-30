@@ -2,8 +2,8 @@
 /*
  * brr_hlsl_test: the HLSL emitter end to end. Hand-encoded programs are decoded, emitted, compiled by DXC and drawn,
  * and one pixel of each target is compared with values worked out by hand from the instruction's definition, or
- * measured on a real RSX (RPCS3 issue #19778). SDL_GPU_DRIVER picks the driver, and with it DXIL or SPIR-V; the last
- * part compiles the cgcomp fixtures and random programs to both.
+ * measured on a real RSX (RPCS3 issue #19778). SDL_GPU_DRIVER picks the driver, and with it DXIL or SPIR-V; a later
+ * part compiles the cgcomp fixtures and random programs to both, and the last one tests the helper that runs DXC.
  */
 #include "dxc.h"
 #include "dxc_pipe.h"

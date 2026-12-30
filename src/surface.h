@@ -3,7 +3,7 @@
  * RSX colour and depth surface formats: how each one sits in guest memory, the SDL3 texture format that holds it,
  * and the conversions between the two. Internal to the renderer.
  *
- * In guest memory a pixel is one big-endian word (16 or 32 bits), or several for the float formats, one per
+ * In guest memory a pixel is one big-endian word (8, 16 or 32 bits), or several for the float formats, one per
  * component: R5G6B5 is a big-endian u16, A8R8G8B8 the big-endian u32 0xAARRGGBB, W16Z16Y16X16 four big-endian
  * halves in the order X, Y, Z, W. The host texture holds the same bits with each word's bytes reversed, so a
  * conversion is a byte swap per word. The X formats write their unused bits as 0 (Z) or 1 (O). Evidence: the
@@ -25,7 +25,7 @@
 typedef struct brr_surface_format {
     uint32_t rsx;               /* SURFACE_FORMAT bits 0-4 (CELL_GCM_SURFACE_*) */
     SDL_GPUTextureFormat sdl;
-    uint8_t bpp;                /* bytes per pixel, the same in guest memory and on the host */
+    uint8_t bpp;                /* bytes per pixel in guest memory; for a colour format also on the host */
     uint8_t swap;               /* the word size whose bytes are reversed: 1, 2 or 4 */
     uint8_t x_and, x_or;        /* applied to each pixel's first byte in guest memory on write-back */
     uint8_t clears;             /* CLEAR_SURFACE is done for it */

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
-/* RSX vertex and fragment programs as an intermediate form (IR) for the HLSL emitter, the interpreter shader (which
- * runs this IR, packed) and the disk cache.
+/* RSX vertex and fragment programs as an intermediate form (IR) for the HLSL emitter and the disassembler, and
+ * later the interpreter shader (which is to run this IR, packed) and the disk cache.
  *
  * Contract, checked by check_contract in tests/program_vp.c (every VP the tests decode) and tests/program_fp.c (the
  * random and mutated FPs):
@@ -78,7 +78,6 @@ enum brr_op {
     BRR_OP_JUMP, BRR_OP_JUMP_A, BRR_OP_CALL, BRR_OP_RET, BRR_OP_END, /* END: VP only; an FP program ends at nins */
     BRR_OP_UNKNOWN,                      /* hwop and words[slot] say what it was */
     BRR_OP_COUNT
-    /* 0x100 and up: ops later lowering passes add (is-NaN, is-Inf, scrub, clamp16, pack); decoders never make them */
 };
 enum brr_tex_kind { BRR_TEX_PLAIN, BRR_TEX_PROJ, BRR_TEX_BIAS, BRR_TEX_LOD, BRR_TEX_GRAD, BRR_TEX_BEM,
                     BRR_TEX_BEM_PROJ };
@@ -89,7 +88,7 @@ enum { BRR_SRC_NEG = 1, BRR_SRC_ABS = 2, BRR_SRC_PERSP = 4, BRR_SRC_INDEXED = 8 
 enum { BRR_INS_SCALAR = 1, BRR_INS_PAIR = 2, BRR_INS_SNAPSHOT = 4, BRR_INS_LABEL = 8 };
 enum {
     BRR_PF_FLOW = 1u << 0,           /* jumps, calls, blocks, BRK or RET */
-    BRR_PF_GOTO = 1u << 1,           /* VP jumps/calls by target: the emitter needs a pc loop or a structuring pass */
+    BRR_PF_GOTO = 1u << 1,           /* VP jumps/calls by target: the emitter writes a loop around a switch */
     BRR_PF_INDIRECT = 1u << 2,       /* VP 0x08: jump through A, the walk is incomplete: refuse */
     BRR_PF_UNKNOWN = 1u << 3,        /* an op of unknown meaning (BRR_OP_UNKNOWN, FP CAL): refuse */
     BRR_PF_DOUBTFUL = 1u << 4,       /* encodings no source settles */

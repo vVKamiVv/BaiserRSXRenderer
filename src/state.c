@@ -8,7 +8,7 @@
 
 static SDL_GPUCompareOp compare_op(uint32_t v)
 {
-    /* GL_NEVER 0x200 to GL_ALWAYS 0x207, in SDL's order; RPCS3 accepts them without the 0x200 too (gcm_enums.cpp). */
+    /* GL_NEVER 0x200 to GL_ALWAYS 0x207, in SDL's order; RPCS3 accepts them without the 0x200 too (gcm_enums.h). */
     return (SDL_GPUCompareOp)(SDL_GPU_COMPAREOP_NEVER + (v & 7u));
 }
 

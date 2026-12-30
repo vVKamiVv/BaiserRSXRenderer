@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * The renderer core: the hook table, the register file, render targets and their guest memory, clears, flips,
- * present and readback.
+ * The renderer core: the hook table, the register file, render targets and their guest memory, tiles, clears,
+ * draws, NV0039 copies, the shader dump, flips, present and readback.
  *
  * Render targets follow docs/plan.md, "Correct by default": each is held in its own format (surface.h), loaded from
  * guest memory when it is new or something else wrote that memory, and written back wherever something outside the
@@ -37,7 +37,7 @@
 enum { OBJ_NONE, OBJ_NV4097, OBJ_NV0039, OBJ_NV3062, OBJ_NV309E, OBJ_NV308A, OBJ_NV3089, OBJ_DRIVER };
 #define BRR_MAX_PAINT 8 /* one per host texture format surface.h uses */
 
-/* NV4097 registers read here that rsx_dispatch has no getter for. */
+/* NV4097 registers read or seeded here by number. */
 #define REG_SURFACE_FORMAT 0x0208
 #define REG_PITCH_A        0x020C
 #define REG_PITCH_B        0x021C
@@ -401,9 +401,9 @@ static uint64_t span_of(uint32_t pitch, uint32_t rbytes, uint32_t rows)
 
 static uint64_t target_span(const target* t) { return span_of(t->pitch, row_bytes(t), t->height); }
 
-/* Rows [y0, y0 + rows) of the target's guest memory, from pixel 0 of row y0, or NULL where that memory is not mapped
- * or the target's rows would overlap. `look` records the read in a capture: every read whose bytes the renderer uses
- * is one, so replay finds the same bytes; a pointer that is only written through is not. */
+/* Guest memory at (location, offset), or NULL where it is not mapped. `look` records the read in a capture: every read
+ * whose bytes the renderer uses is one, so replay finds the same bytes; a pointer that is only written through is
+ * not. */
 static uint8_t* guest_at(brr* r, uint32_t location, uint32_t offset, uint32_t size, int look)
 {
     if (look) return guest_bytes(r, location, offset, size);
@@ -522,6 +522,8 @@ static int target_mapped(brr* r, const target* t)
     return target_window(r, t, &lo, &len) && guest_at(r, t->location, lo, len, 0) != NULL;
 }
 
+/* Rows [y0, y0 + rows) of the target's guest memory, from pixel 0 of row y0, or NULL where that memory is not mapped
+ * or the target's rows would overlap. `look` as in guest_at. */
 static uint8_t* target_mem(brr* r, const target* t, uint32_t y0, uint32_t rows, int look)
 {
     const uint32_t rb = row_bytes(t);
@@ -1457,7 +1459,7 @@ static target* surface_target(brr* r, const rsx_dsp_surface* s, uint32_t locatio
         /* shortcut: texels wider than 4 bytes swizzle in 4-byte units (docs/plan.md, "Hardware facts"); do that
          * when a game draws to one. */
         static int warned;
-        warn_once(&warned, "a swizzled surface of a float format is not done; it is not drawn");
+        warn_once(&warned, "a swizzled surface of a wide float format is not done; it is not drawn");
         return NULL;
     }
     if (sw) return bind_target(r, location, offset, sw * fmt->bpp, fmt, sw, sh, 1);
@@ -1545,7 +1547,7 @@ static void on_clear(void* user, const rsx_dispatch* rsx, u32 mask)
     const brr_surface_format* fmt = brr_color_format(s.color_format);
     if (!fmt || !fmt->clears) {
         static int warned;
-        warn_once(&warned, "a colour clear of G8B8 or a float surface format is not done yet; it is skipped");
+        warn_once(&warned, "a colour clear of G8B8 or a wide float surface format is not done yet; it is skipped");
         return;
     }
     const SDL_FColor c = brr_clear_value(fmt, argb);

@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
  * BaiserRSXRenderer: draws the RSX command stream that ps3recomp's FIFO walker hands it through rsx_raw_hooks, on
- * Direct3D 12, Vulkan or Metal through SDL3's GPU API.
+ * Direct3D 12, Vulkan or Metal (only colour clears and flips so far) through SDL3's GPU API.
  *
  * All GPU work happens on one thread: the one that calls brr_create, the walker-thread hooks, brr_pump, brr_present
- * and brr_read_frame. The `flip`, `display_buffer` and `tile` hooks may come from other threads; a flip or a tile
- * change is queued and taken on the render thread at its next call.
+ * and brr_read_frame. The `flip`, `display_buffer`, `tile` and `guest_wrote_ea` hooks may come from other
+ * threads; a flip or a tile change is queued and taken on the render thread at its next call.
  */
 #ifndef BRR_H
 #define BRR_H
@@ -20,8 +20,8 @@ extern "C" {
 typedef struct brr brr;
 
 /* Guest memory: a pointer to `size` bytes at (location, offset), or NULL where none are mapped. The renderer reads
- * them, and writes render targets back into them. location is RSX_RAW_LOCATION_LOCAL or RSX_RAW_LOCATION_MAIN;
- * offset is an RSX offset in that location. */
+ * them, and writes render targets and NV0039 copies into them. location is RSX_RAW_LOCATION_LOCAL or
+ * RSX_RAW_LOCATION_MAIN; offset is an RSX offset in that location. */
 typedef uint8_t* (*brr_guest_fn)(void* user, uint32_t location, uint32_t offset, uint32_t size);
 
 /* A page-write watch over guest memory, such as ps3recomp's vm_watch. `watch` starts watching a range and returns an
@@ -53,7 +53,8 @@ const rsx_raw_hooks* brr_hooks(brr* r);
 
 /* Window events. Returns -1 once the window was closed, else 0. */
 int brr_pump(brr* r);
-/* Show the frame of the last flip in the window, scaled to fit. Does nothing headless. */
+/* Show the frame of the last flip in the window, scaled to fit. Headless, it only takes queued flips and tile
+ * changes and submits the work so far. */
 void brr_present(brr* r);
 
 /* The frame of the last flip as RGBA8 rows, `*w` x `*h`, alpha forced to 255 (the display ignores it). Free it with

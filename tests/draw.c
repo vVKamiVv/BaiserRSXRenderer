@@ -2,9 +2,9 @@
 /*
  * brr_draw_test: draws through the renderer's hooks, with guest memory in this process and no game.
  *
- * Every picture is worked out here from the draw's own numbers, in pixels: the viewport maps clip space to window
- * space one to one unless a test says otherwise. The programs only copy, so what is tested is the way there: vertex
- * sources and primitives, constants, and the fixed-function state.
+ * Every picture is worked out here from the draw's own numbers, in pixels: the viewport maps clip space to window space
+ * one to one unless a test says otherwise. The programs only copy, add or fetch a texture, so what is tested is the way
+ * there: vertex sources and primitives, constants, and the fixed-function state.
  */
 #include "brr/brr.h"
 #include "brr/capture.h"
@@ -72,7 +72,7 @@ static uint32_t get32(uint32_t loc, uint32_t off)
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 
-/* ---- programs: MOV and ADD, in the encodings tests/hlsl.c writes ---------------------------------------------- */
+/* ---- programs: MOV, ADD and texture fetches, in the encodings tests/hlsl.c writes ------------------------------ */
 
 /* o[HPOS] = v[0]; o[COL0] = v[3] */
 static const uint32_t k_vp_pass[2][4] = {

@@ -2,11 +2,11 @@
 /*
  * brr_memory_test: render targets and guest memory, with guest memory in this process and no game.
  *
- * Checks loading a new target from guest memory, each colour format's layout there, write-back at a label and before
- * the walker's CPU copies, the walker's own writes, game writes found by comparing memory or by a page-write watch,
- * a surface of another format over a target, a display buffer that only guest memory holds, NV0039 copies, and
- * targets and copies over tiles in main memory. Expected bytes come from each case's own numbers; under a tile, from
- * ps3recomp's tile formula.
+ * Checks loading a new target from guest memory, each colour format's layout there, depth, stencil and swizzled
+ * targets, write-back at a label and before the walker's CPU copies, the walker's own writes, game writes found by
+ * comparing memory or by a page-write watch, a surface of another format over a target, a display buffer that only
+ * guest memory holds, NV0039 copies, targets and copies over tiles in main memory, and captures. Expected bytes come
+ * from each case's own numbers; under a tile, from ps3recomp's tile formula.
  */
 #include "brr/brr.h"
 #include "brr/capture.h"

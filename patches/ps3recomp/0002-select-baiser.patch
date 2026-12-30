@@ -48,16 +48,17 @@ index f0a6fcb..137312a 100644
          runtime/host/host_posix.c
          runtime/host/host_stubs.c
 diff --git a/runtime/host/host_posix.c b/runtime/host/host_posix.c
-index 56a14f7..5f5895f 100644
+index 56a14f7..df6e569 100644
 --- a/runtime/host/host_posix.c
 +++ b/runtime/host/host_posix.c
-@@ -28,7 +28,27 @@
+@@ -28,7 +28,28 @@
   * headless software path -- which is what lets this harness run on Linux,
   * where no real backend exists yet. Both expose the same four entry points
   * plus the same two test hooks, so the body below is backend-agnostic. */
 -#if defined(__APPLE__)
 +#if defined(PS3RECOMP_RSX_BAISER)
-+/* BaiserRSXRenderer (its src/ps3recomp_glue.c). It runs no guest programs yet. */
++/* BaiserRSXRenderer (its src/ps3recomp_glue.c). It counts no guest draws, so the
++ * checks of the guest-program modes are off. */
 +#  include <stdint.h>
 +int      brr_backend_init(uint32_t w, uint32_t h, const char* title);
 +void     brr_backend_shutdown(void);
@@ -80,7 +81,7 @@ index 56a14f7..5f5895f 100644
  #  include "rsx_metal_backend.h"
  #  define HOST_BACKEND_NAME     "Metal"
  #  define HOST_BACKEND_GUEST_SHADERS 1
-@@ -73,7 +93,11 @@
+@@ -73,7 +94,11 @@
  #include "../../libs/input/cellPad.h"
  
  #include <ps3emu/guest_call.h>
@@ -93,7 +94,7 @@ index 56a14f7..5f5895f 100644
  #include <stdint.h>
  #include <stdio.h>
  #include <stdlib.h>
-@@ -1155,6 +1179,15 @@ static void submit_frame(int with_draw)
+@@ -1155,6 +1180,15 @@ static void submit_frame(int with_draw)
       * themselves so the display's lands after the offscreen pass rather than
       * in front of it. */
      if (with_draw != 9 && with_draw != 10) {
@@ -109,7 +110,7 @@ index 56a14f7..5f5895f 100644
          emit(NV4097_SET_COLOR_CLEAR_VALUE, CLEAR_ARGB);
          if (with_draw == 4 || with_draw == 12) {
              /* CLEAR_SURFACE bits: 0x01 depth, 0x02 stencil, 0xF0 the four
-@@ -1350,8 +1383,12 @@ static int run_audio_pad_check(void)
+@@ -1350,8 +1384,12 @@ static int run_audio_pad_check(void)
           * frame loop would. No controller is expected to be attached. */
          for (int i = 0; i < 30; i++) {
              cellPad_poll();

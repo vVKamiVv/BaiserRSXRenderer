@@ -74,7 +74,7 @@ if(TARGET ps3recomp_runtime)
     brr_warnings(baiser_rsx_ps3recomp)
 endif()
 
-option(BRR_BUILD_TESTS "Build the replay host and the golden-image tests" ON)
+option(BRR_BUILD_TESTS "Build the replay host and the tests" ON)
 if(BRR_BUILD_TESTS)
     # PNG reading and writing for the golden images (public domain or MIT).
     FetchContent_Declare(stb GIT_REPOSITORY https://github.com/nothings/stb.git
