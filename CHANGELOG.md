@@ -268,7 +268,8 @@
     blending, colour masks, culling and depth offset. Draws go to up to four colour targets and a depth target, which
     follow the same memory rules as for clears. Draws to the two wide float formats work, although clears of them are
     still skipped;
-  - `WINDOW_OFFSET` moves where the surfaces of clears and draws start in memory;
+  - `WINDOW_OFFSET` moves where the surfaces of clears and draws start in memory (swizzled surfaces that it moves are
+    skipped);
   - shaders and pipelines are made at their first use and kept in memory (`src/pipeline.c`): up to 4096 pipelines and
     128 MiB of programs. The game waits while a new program is compiled. When a shader can't be made, the draws that
     need it are skipped, with one message for each program and key. Without `brr_shader_compiler` and `dxcompiler.dll`,

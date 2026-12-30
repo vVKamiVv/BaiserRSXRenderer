@@ -57,12 +57,13 @@ target by target.
 
 - **Raw RSX methods.** An RSX method is one command in the FIFO: a method number and its argument.
   - ps3recomp keeps the command-buffer walk, JUMP/CALL and the semaphore waits.
-  - A new hook table passes the renderer every method the walk decodes, in FIFO order. It also tells the renderer
-    of each flip and display-buffer change, and calls it before each label and report write.
+  - A new hook table passes the renderer every method the walk decodes, in FIFO order (except the NV406E semaphore
+    commands, which the walk handles; a release arrives as a `sync` call). It also tells the renderer of each
+    flip, display-buffer change and tile binding, and calls it before each label and report write.
   - The hook table also reports writes that ps3recomp makes to the PS3's memory on the game's behalf, such as SPU DMA.
     Writes by the PPU (the main CPU) are found through ps3recomp's page-write tracking (see "Correct by default").
-  - The renderer keeps its own register file: a copy of every RSX register's last written value. A copy of
-    ps3recomp's `rsx_dispatch.c` (MIT) can be its starting point.
+  - The renderer keeps its own register file: a copy of every RSX register's last written value. It is
+    ps3recomp's `rsx_dispatch.c` (MIT), copied unchanged.
   - ps3recomp's own backend interface (`rsx_draw_backend`, 40 callbacks) is not used, for three reasons:
     - its layout differs between ps3recomp versions;
     - it passes HLSL that ps3recomp generated, not the game's shader microcode;
@@ -72,10 +73,10 @@ target by target.
     PSRecomp-AutoToolkits pins (`e85647a`).
   - The patches are refreshed when that pin moves.
   - The core patch adds the hook table to `cellGcmSys.c`.
-  - The 2D engines move to the renderer, so render targets can stay on the GPU. These are NV3062 and NV309E (the
-    linear and swizzled destination surfaces), NV308A (image data written inline in the FIFO), NV3089 (scaled image
-    copy) and NV0039 (memory copy). In ps3recomp the 2D engines copy on the CPU, and NV0039 is not implemented: the
-    walk only logs it.
+  - The 2D engines are to move to the renderer, so render targets can stay on the GPU. So far it makes only the NV0039
+    copies, on the CPU. The engines are NV3062 and NV309E (the linear and swizzled destination surfaces), NV308A
+    (image data written inline in the FIFO), NV3089 (scaled image copy) and NV0039 (memory copy).
+    In ps3recomp the 2D engines copy on the CPU, and NV0039 is not implemented: the walk only logs it.
 - **SDL2.** On Linux and macOS, ps3recomp uses SDL2 for pads (cellPad) and audio (cellAudio). On Windows it does not
   use SDL2. SDL3 replaces SDL2 there once the renderer runs on Linux and macOS.
 
@@ -114,7 +115,8 @@ to 0), and are all below 2^-62, so all 2^24 values come back exact. Draws can't 
 devices, and the occlusion count was exact on both:
 - WARP, Direct3D 12's software device. SDL3 has no setting to pick WARP; it always takes adapter 0, which is WARP
   on a machine with no GPU. The test ran on a modified SDL3 copy that selects WARP explicitly. Unmodified SDL3 on a
-  GPU-less CI runner, such as GitHub's Windows runners, has not been run yet; the first CI run checks it.
+  GPU-less CI runner, such as GitHub's Windows runners, has not been run yet: there is no CI yet, and its first run
+  is to check it.
 - lavapipe, Mesa's software Vulkan, with unmodified SDL3. It has no 2x MSAA, only 4x, so tests that use 2x MSAA
   supersample on it instead.
 
@@ -127,8 +129,9 @@ devices, and the occlusion count was exact on both:
   - ps3recomp's page-write tracking (`runtime/memory/vm_watch.h`, off unless `PS3RECOMP_VM_WRITE_WATCH=1`);
   - writing back only where a reader can exist. Reads can't be observed, only writes, so the starting rule is:
     - targets in main memory are written back at each label or report write, where the PPU and SPUs can look;
-    - targets in RSX local memory are written back when a known reader appears: a 2D transfer, an NV0039 copy, or a
-      texture that samples the target in another format;
+    - targets in RSX local memory are written back when a known reader appears: a 2D transfer, an NV0039 copy, a
+      flip, another surface over the target, or a draw that reads vertices, indices or a fragment program there; from
+      step 4 on, also a texture that samples the target in another format;
     - small local targets, colour or depth, of at most 4096 pixels (64x64), are also written back at each label or
       report write. They are copied in the same batch as the main-memory targets, and the label waits for that
       batch, as every label waits for the GPU work before it. The inFAMOUS 2 port instead lets the copies reach
@@ -147,11 +150,11 @@ devices, and the occlusion count was exact on both:
     16 MB/s, a CPU read of one 1280x720 colour target takes about 230 ms, so a game that needs a target on the CPU
     has the RSX copy it into main memory first. Small reads, like inFAMOUS 2's 20x11 target (under 1 KB), stay cheap
     enough for a game to make; the small-target rule covers those.
-  - An opt-in check mode finds reads that the rule misses. At each label or report write, it removes all access to
-    the memory pages of local targets. A PPU or SPU read of those pages then faults. The renderer writes the target
-    back, restores access to its pages and logs the read. The mode costs nothing when off. It needs a second,
-    unprotected mapping of the PS3's memory, so that the renderer's own reads (texture uploads, vertex fetch, the
-    command-buffer walk) don't fault. ps3recomp doesn't provide that mapping yet.
+  - Planned: an opt-in check mode that finds reads that the rule misses. At each label or report write, it would remove
+    all access to the memory pages of local targets. A PPU or SPU read of those pages would then fault. The renderer
+    would write the target back, restore access to its pages and log the read. The mode would cost nothing when off. It
+    needs a second, unprotected mapping of the PS3's memory, so that the renderer's own reads (texture uploads, vertex
+    fetch, the command-buffer walk) don't fault. ps3recomp doesn't provide that mapping yet.
 - Vertex data stays big-endian and in the PS3's formats. The vertex shader decodes it. This comes in step 5; until then,
   the CPU converts each vertex to 32-bit floats.
 
@@ -271,8 +274,8 @@ devices, and the occlusion count was exact on both:
 
 ### Window and extras
 
-The window, present, post-processing, pipeline warm-up list and texture packs work as in
-[BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer).
+The window and present work as in [BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer).
+Post-processing, the pipeline warm-up list and texture packs are to follow it too; none of them is built yet.
 
 ## Testing without a game
 
@@ -281,12 +284,14 @@ The renderer is built and tested without any game first:
 - **A replay host:** a small program that feeds the renderer RSX methods and memory blocks recorded in files. The
   renderer can record the methods and memory of the frames it draws in the same file format.
 - **ps3recomp's synthetic host scenes,** built for Windows and run through this renderer. About twenty scenes cover
-  textures, MRT, depth, mipmaps, cube maps, float targets and more.
-- **New synthetic scenes** written with PSL1GHT's RSX command writers (MIT), which build and run on a PC. Their
-  shaders come from PSL1GHT's `cgcomp -a`, which assembles NV40 programs without NVIDIA's Cg library. These are the
-  only test inputs that can go into this repository and its CI, because they hold no game data.
-- **Golden images:** each test has a reference image and hash, and a tolerance. A failing test writes a difference
-  image. A second run checks that the output repeats.
+  textures, MRT, depth, mipmaps, cube maps, float targets and more. So far only the default clear scene is a test here;
+  "Not implemented yet" in [building.md](building.md) says what the others do.
+- **New synthetic scenes,** written by hand (`tests/scenes.c`), and later also with PSL1GHT's RSX command writers (MIT),
+  which build and run on a PC. PSL1GHT's `cgcomp -a` assembles NV40 programs without NVIDIA's Cg library; some of the
+  test programs come from it. Only synthetic inputs like these can go into this repository and its CI, because they
+  hold no game data.
+- **Golden images:** each scene has a reference image, and the frame must match it exactly (`brr_replay` can allow a
+  `--tolerance`). A failing test writes a difference image. A second run checks that the output repeats.
 
 A developer's RPCS3 captures of games they own can check the command stream locally. They never go into this
 repository. They aren't complete frames: they lack the vertex-program constants, the label and report memory, and
@@ -331,7 +336,9 @@ the render targets' contents at the start of the frame.
    - Left:
      - G8B8, clears of the two wide float formats (`F_W16Z16Y16X16` and `F_W32Z32Y32X32`), and swizzled targets for
        those two formats (which need the 4-byte swizzle unit);
-     - clears of, and draws to, swizzled surfaces that `WINDOW_OFFSET` moves;
+     - clears of only some colour channels;
+     - clears of, and draws to, swizzled surfaces that are antialiased, larger than `8192x8192`, over a tile, or moved
+       by `WINDOW_OFFSET`;
      - the 2D engines (`NV3062`, `NV309E`, `NV308A`, `NV3089`) and `NV0039` on the GPU, once a PS3 test settles how
        `NV3089` clips, where it samples within a source pixel, how it filters and how it converts formats (see "Open
        questions"). Until then, the 2D engines stay CPU copies made by `ps3recomp`'s walker (reported to the renderer
@@ -377,7 +384,8 @@ the render targets' contents at the start of the frame.
    draw decodes both its programs again and has a render pass of its own, and every submission has its own vertex
    buffers.
 6. **Occlusion queries** with the blend counter, and conditional rendering.
-7. **A first game.** Project Pyrrhus (Killzone 2), compared with ps3recomp's live-draw renderer and with RPCS3.
+7. **Games.** The first, Hyperdimension Neptunia, already draws its first frames, with every texture white until step 4.
+   Next is Project Pyrrhus (Killzone 2), compared with ps3recomp's live-draw renderer and with RPCS3.
 8. **Enhancements.** Internal resolution, MSAA, texture packs.
 
 ## Hardware facts
@@ -404,7 +412,7 @@ out the same way. Their defaults are set in `brr_hlsl_policy_default` (`src/hlsl
 | 24-bit float depth | E8M16 with bias 127: the fp32 bits shifted right by 7. Depth values above 1 are stored. A clear stores the clear value's bits unchanged. Coded in `brr_depth_to_host` (`src/surface.c`) and `src/shaders/pack.frag.hlsl`; pinned by `tests/memory.c`. | The PS3 output of a depth-format test, posted on RPCS3 issue #19726. RPCS3 PR #19758 changed RPCS3 to match it. |
 | Depth surfaces in guest memory | Each pixel is one big-endian word. Z16: a u16 of unorm16 depth. Z24S8: a u32 with unorm24 depth in bits 31-8 and stencil in bits 7-0. When bit 12 of CONTROL0 (0x03B0) is set, the depth is a float. Z16 then holds E4M12: no sign bit, a 4-bit exponent E, a 12-bit mantissa M and bias 16, worth 2^(E-16)(1 + M/4096), or M * 2^-27 when E is 0. Depth of 1 or more is stored as 0xFFFF, the largest value, just below 1. Z24S8 then holds E8M16 (the row above) in bits 31-8, and the stencil stays in bits 7-0. Coded in `src/surface.c` (`brr_zeta_format`, `brr_depth_to_host`) and `src/shaders/pack.frag.hlsl`; pinned by `tests/memory.c`. | The layouts, both float encodings and E4M12's saturation (depth 1 and 2 both stored as 0xFFFF): the PS3 output of the depth-format test on RPCS3 issue #19726. CONTROL0's bit: RPCS3's `rpcs3/Emu/RSX/rsx_decode.h`, read for the fact only. |
 | Depth and stencil clear value | CLEAR_SURFACE writes ZSTENCIL_CLEAR_VALUE's bits as they are, in all four depth formats: the low 16 bits for Z16, and for Z24S8 bits 31-8 as depth and bits 7-0 as stencil. Depth and stencil are cleared together or alone, over the same area as a colour clear. Z16 has no stencil, so a stencil-only clear of Z16 does nothing. Coded in `zs_clear` (`src/brr.c`) and pinned by `tests/memory.c`. | The same PS3 output on RPCS3 issue #19726: a clear stores the clear value's bits raw in all four formats. |
-| Swizzled render targets | `SURFACE_FORMAT` (`0x0208`) type 2 (bits 8-11). Size is `2^lw` x `2^lh` from bits 16-23 (`lw`) and 24-31 (`lh`), up to `8192x8192`; clears and draws clip to the scissor, surface clip and that size. Surface pitches are ignored: pixels are packed into one run of `width * height * bytes per pixel` bytes in 2D Morton order (interleaving the bits of pixel coordinates `(x, y)` from the lowest bit up, an `x` bit then a `y` bit, while both have bits left, then the longer axis's remaining bits in order). The depth (zeta) surface is swizzled whenever the colour surface is, at the same size with its own pixel size. Antialiased swizzled surfaces, those larger than `8192x8192` and those moved by `WINDOW_OFFSET` are skipped with a warning; formats wider than 4 bytes are skipped with a warning because the 4-byte swizzle unit below is not coded yet. Coded in `brr_swizzle_masks`, `brr_deposit` and `brr_extract` (`src/surface.c`) and `surface_swizzle`, `surface_target`, `bind_target`, `swz_row` and `written_bytes` (`src/brr.c`); pinned by `tests/memory.c`. | Mesa's nv30 driver: `nv30_state_validate.c` sets one type field for colour and zeta and writes the log2 sizes; `nv30_transfer.c` (`swizzle2d_ptr`) gives the Morton order; `nv30_miptree.c` never swizzles an antialiased miptree (surface). RPCS3 (read for facts only): `RSXGraphEngine.cpp` ("packed render", ignoring the surface pitch) and `TextureUtils.cpp` (`calculate_z_index`). No PS3 test recorded. |
+| Swizzled render targets | `SURFACE_FORMAT` (`0x0208`) type 2 (bits 8-11). Size is `2^lw` x `2^lh` from bits 16-23 (`lw`) and 24-31 (`lh`), up to `8192x8192`; clears and draws clip to the scissor, surface clip and that size. Surface pitches are ignored: pixels are packed into one run of `width * height * bytes per pixel` bytes in 2D Morton order (interleaving the bits of pixel coordinates `(x, y)` from the lowest bit up, an `x` bit then a `y` bit, while both have bits left, then the longer axis's remaining bits in order). The depth (zeta) surface is swizzled whenever the colour surface is, at the same size with its own pixel size. Antialiased swizzled surfaces, those larger than `8192x8192` and those moved by `WINDOW_OFFSET` are skipped with a warning; formats wider than 4 bytes are skipped with a warning because the 4-byte swizzle unit below is not coded yet. Coded in `brr_swizzle_masks`, `brr_deposit` and `brr_extract` (`src/surface.c`) and `surface_swizzle`, `surface_target`, `bind_target`, `layout_row` and `written_bytes` (`src/brr.c`); pinned by `tests/memory.c`. | Mesa's nv30 driver: `nv30_state_validate.c` sets one type field for colour and zeta and writes the log2 sizes; `nv30_transfer.c` (`swizzle2d_ptr`) gives the Morton order; `nv30_miptree.c` never swizzles an antialiased miptree (surface). RPCS3 (read for facts only): `RSXGraphEngine.cpp` ("packed render", ignoring the surface pitch) and `TextureUtils.cpp` (`calculate_z_index`). No PS3 test recorded. |
 | Swizzle unit for texels wider than 4 bytes | 4-byte words, not whole texels. ps3recomp swizzles whole texels, which is wrong. | RPCS3 PR #18627 made this change and fixed three games. |
 | Tiled main memory | The tile address formula that matches the PS3 dump: RPCS3's formula and ps3recomp's `rsx_tile_address` both match it. A main-memory tile's offset and size must be multiples of 64 KB (`CELL_GCM_TILE_ALIGN_OFFSET` and `CELL_GCM_TILE_ALIGN_SIZE`), its pitch must be one `cellGcmSetTile` accepts (512 bytes to 64 KB: 1, 3, 5, 7 or 13 times a power of two times 256), and it must end at least one 64-row band below 4 GB so block numbers fit in 32 bits; any other main-memory tile is taken as unbound with a one-time warning. Local-memory tiles are ignored under ps3recomp's model (not a recorded hardware test). The bank comes from bits 4-5 of the tile word; the `tile` hook passes `cellGcmSetTile`'s stored `bank` argument, which the renderer masks to 0-3. Coded in `third_party/ps3recomp/rsx_tiling.h` (`rsx_tile_address`) and `take_tiles`, `tile_window`, `view_copy`, `surface_layout` and `nv0039_tiled` (`src/brr.c`); pinned by `tests/memory.c` and `tests/scenes.c`. | The formula: a PS3 dump of tiled main memory at pitch 8192, banks 0-3 (RPCS3 PR #19785). The bank bits: RPCS3 PR #20071, which fixed a game. The 64 KB alignment constants (`CELL_GCM_TILE_ALIGN_OFFSET` and `CELL_GCM_TILE_ALIGN_SIZE`): RPCS3's `rpcs3/Emu/RSX/gcm_enums.h`, read for the values only. |
 | Colour surfaces in guest memory | Each pixel is one big-endian word: 16 bits for R5G6B5 and X1R5G5B5, 8 for B8, 32 for the other formats. The two float formats store one big-endian word per component (16-bit halves for W16Z16Y16X16, 32-bit floats for W32Z32Y32X32) in the order X, Y, Z, W. The X formats (X1R5G5B5, X8R8G8B8, X8B8G8R8) write their unused bits as 0 (Z variants) or 1 (O variants). G8B8: unknown (see "Open questions"). Coded in `src/surface.c`; `tests/memory.c` pins the 11 formats that have clears, and `tests/draw.c` a pixel that a draw writes in W16Z16Y16X16. No test covers W32Z32Y32X32 yet. | The byte swaps and channel order that RPCS3 applies to each surface format when it moves one to or from guest memory (`rpcs3/Emu/RSX/GL/GLRenderTargets.cpp`, `GLTexture.cpp`), and its comment "Prefix o = 1, z = 0". No PS3 test recorded. |
@@ -412,7 +420,7 @@ out the same way. Their defaults are set in `brr_hlsl_policy_default` (`src/hlsl
 | Anti-aliasing sample positions | Unknown. Anti-aliased surfaces are drawn supersampled, one pixel per sample, instead of with host MSAA. For now the samples lie on a regular grid; the RSX's positions are to go in one table. | None recorded |
 | Subchannel bindings | `SET_OBJECT` (method 0) binds a 32-bit object handle to one of the eight FIFO subchannels `(method >> 13) & 7`. Until a `SET_OBJECT` arrives, `libgcm`'s initial bindings apply: 0 `NV4097` (`0x31337000`), 1 `NV0039` (`0x31337303`), 2 unbound, 3 `NV3062` (`0x313371C3`), 4 `NV309E` (`0x31337A73`), 5 `NV308A` (`0x31337808`), 6 `NV3089` (`0x3137AF00`), 7 the driver object (`0xCAFEBABE`). Binding an unknown handle with `SET_OBJECT` prints a one-time warning on `stderr`, and later methods on that subchannel are ignored. Coded in `libgcm_objects`, `object_of` and `hook_method` (`src/brr.c`); pinned by `tests/memory.c`. | RPCS3's reset image (`rpcs3/Emu/RSX/rsx_methods.cpp`, read for facts only); PSL1GHT's `librsx` uses the same subchannels. No PS3 test recorded. |
 | NV0039 (memory to memory) | `BUFFER_NOTIFY` (`0x0328`) copies `LINE_COUNT` (`0x0320`) lines of `LINE_LENGTH` (`0x031C`) bytes from `OFFSET_IN` (`0x030C`) to `OFFSET_OUT` (`0x0310`), lines signed `PITCH_IN` (`0x0314`) and `PITCH_OUT` (`0x0318`) bytes apart. `FORMAT` (`0x0324`) bits 0-7 set the source byte stride and bits 8-15 the destination byte stride (1-4: one byte read every in-stride bytes, one written every out-stride bytes). `DMA_IN` (`0x0184`) and `DMA_OUT` (`0x0188`) accept `0xFEED0000` (local) or `0xFEED0001` (main), reset to main in and local out. Overlapping source and destination copy as if the whole source were read first. Zero `LINE_LENGTH` or `LINE_COUNT` does nothing. Non-memory DMA handles, strides outside 1-4, over 64 MB copied (`LINE_LENGTH * LINE_COUNT`), a source or destination byte span over 64 MB, or spans outside the 4 GB offset range skip the copy with a one-time warning; unmapped guest memory skips it with a separate one-time warning. Coded in `nv0039_copy` and `brr_create` (`src/brr.c`); pinned by `tests/memory.c` and `tests/scenes.c`. | Method offsets, reset DMAs, signed pitches, byte strides and overlap buffering: RPCS3 (`rpcs3/Emu/RSX/NV47/HW/nv0039.cpp` and `rsx_methods.cpp`, read for facts only). Split limits (at most 2047 lines of at most `0x3FFFFF` bytes, pitches within `+-32768`): PSL1GHT's `rsxSetTransferData`. No PS3 test recorded. |
-| Fragment program slots and offsets (`brr_policy`) | `fp_data_slot` = `TYPE2_ALU`: a 16-byte inline-constant slot follows each instruction that is not a flow op and has a source field of type 2 (constant). The decoder also tries the three other rules on every program: `TYPE2_ALU_NOFENCE` (not after `FENCT` or `FENCB` either), `READ` (only when a source the op reads is of type 2) and `TYPE2_ANY` (after flow ops too). `fp_branch_base` = `START`: the dword offsets of `IF`, `LOOP`, `REP` and `CAL` count from the program's first slot (`FIRST_OP`: from the first slot that is not a `NOP`). `fp_max_slots` = 8192: a program with no `END` within 8192 slots is refused. The field is clamped to 1-16384. Coded in `fp_takes_slot`, `fp_scan`, `fp_offset_to_slot` and `brr_fp_decode` (`src/fp_decode.c`); pinned by `tests/program_fp.c` and `tests/program_common.c`. | `fp_data_slot`: RPCS3's `ProgramStateCache.cpp`, whose `NOP` case is marked "verified on real hardware", and cgcomp's `compilerfp.cpp`. `fp_branch_base`: Mesa's `nvfx_fragprog.c` and cgcomp count from slot 0; RPCS3's start finder skips leading `NOP`s. `fp_max_slots`: Mesa's `nv30_screen.c` caps a fragment program at 4096 instructions, and each may carry a constant slot. RPCS3 read for facts only. No PS3 test recorded. |
+| Fragment program slots and offsets (`brr_policy`) | `fp_data_slot` = `TYPE2_ALU`: a 16-byte inline-constant slot follows each instruction that is not a flow op and has a source field of type 2 (constant). The decoder also tries the three other rules on every program: `TYPE2_ALU_NOFENCE` (not after `FENCT` or `FENCB` either), `READ` (only when a source the op reads is of type 2) and `TYPE2_ANY` (after flow ops too). `fp_branch_base` = `START`: the dword offsets of `IF`, `LOOP`, `REP` and `CAL` count from the program's first slot (`FIRST_OP`: from the first slot that is not a `NOP`). `fp_max_slots` = 8192: a program with no `END` within 8192 slots is refused. The field is clamped to 1-16384. Coded in `fp_takes_slot`, `fp_scan`, `fp_offset_to_slot` and `brr_fp_decode` (`src/fp_decode.c`); pinned by `tests/program_fp.c` and `tests/program_common.c`. | `fp_data_slot`: RPCS3's `ProgramStateCache.cpp`, its `FPToCFG.cpp`, whose `NOP` case is marked as verified on real hardware, and cgcomp's `compilerfp.cpp`. `fp_branch_base`: Mesa's `nvfx_fragprog.c` and cgcomp count from slot 0; RPCS3's start finder skips leading `NOP`s. `fp_max_slots`: Mesa's `nv30_screen.c` caps a fragment program at 4096 instructions, and each may carry a constant slot. RPCS3 read for facts only. No PS3 test recorded. |
 | Fragment program fields (`brr_policy`) | `fp_cc_select` = 1: W1 bit 30 selects the condition register written (CC0 or CC1), and W1 bit 31 the one read. The absolute-value bits of sources 1 and 2 are W2 bit 18 and W3 bit 18. (0: W1 bits 30 and 31 are those absolute-value bits, and only CC0 exists.) `fp_src_prec` = 0: three 3-bit source precision fields, in W2 bits 19-21, 22-24 and 25-27 (1: one 2-bit field, in W2 bits 19-20). Coded in `fp_src`, `fp_dest` and `fp_pred` (`src/fp_decode.c`); pinned by `tests/program_fp.c` and `tests/program_common.c`. | `fp_cc_select`: current Mesa, cgcomp and RPCS3's `RSXFragmentProgram.h`; older Mesa put the absolute-value bits at W1 bits 30 and 31. `fp_src_prec`: RPCS3's `RSXFragmentProgram.h` has three fields; Mesa's `nvfx_shader.h` has one. RPCS3 read for facts only. No PS3 test recorded. |
 | Fragment program behaviour (`brr_policy`) | `fp_mask0_all` = 0: a write mask of 0 writes nothing (1: it writes xyzw). `fp_lod_src1` = 1: the LOD of `TXL` and the bias of `TXB` come from source 1's x (0: from source 0's w). `fp_any_lane` = 1: flow ops and `KIL` pass when any lane of the condition swizzle passes (0: only the first lane counts). `fp_loop_signed` = 1: the `LOOP` increment, W2 bits 19-26, is signed (0: unsigned). Coded in `fp_dest`, `fp_reads`, `fp_tex_operands`, `fp_pred` and `fp_flow_fields` (`src/fp_decode.c`); pinned by `tests/program_fp.c` and `tests/program_common.c`. | `fp_mask0_all`: RPCS3's interpreter, and the vertex scalar case a real RSX settled (last row); RPCS3's decompiler and ps3recomp write xyzw. `fp_lod_src1`: RPCS3's `GLSLCommon.cpp` and ps3recomp; Mesa's `nvfx_fragprog.c` uses source 0's w. `fp_any_lane`: RPCS3's `FragmentProgramDecompiler.cpp`; ps3recomp tests the first lane. `fp_loop_signed`: RPCS3's `FragmentProgramDecompiler.cpp`; ps3recomp reads the increment as unsigned. RPCS3 read for facts only. No PS3 test recorded. |
 | Vertex program conditions (`brr_policy`) | `vp_cc_rule` = `RPCS3`: a unit with no temp destination writes its result to the condition register in two cases. Either D0's output field is none (`0x1F`) and D0 bit 14 or bit 29 is set, or the output field names an output that the other unit owns. (`ENVY`: the unit writes it when D0 bit 14 is set and D0 bit 29 names the unit, 1 for vector and 0 for scalar.) `vp_test_scalar` = 1: the condition test that D0 bit 13 turns on also predicates the scalar unit's writes (0: the vector unit's only). `vp_fl_drops` = 0: a condition of `FL` with D0 bit 13 clear does not drop a slot's writes (1: it drops them). `vp_branch_test` = 1: flow ops test the condition even with D0 bit 13 clear (0: they are then unconditional). `vp_any_lane` = 1: flow ops pass when any lane of the condition swizzle passes (0: only the first lane counts). Coded in `vp_cc` and `vp_pred` (`src/vp_decode.c`); pinned by `tests/program_vp.c` and `tests/program_common.c`. | `vp_cc_rule`: RPCS3's `VertexProgramDecompiler.cpp`; envytools' `isa.rst` gives the `ENVY` rule. `vp_test_scalar`: RPCS3's decompiler and ps3recomp; RPCS3's interpreter does not predicate the scalar unit. `vp_fl_drops`: RPCS3's interpreter and ps3recomp; RPCS3's decompiler drops the writes. `vp_branch_test`: RPCS3's `GetCond`, and ps3recomp's translator, whose notes say every branch in the programs it translated has D0 bit 13 clear and a real condition. `vp_any_lane`: NVIDIA's NV_vertex_program2 spec and RPCS3; ps3recomp tests the first lane. RPCS3 read for facts only. No PS3 test recorded. |

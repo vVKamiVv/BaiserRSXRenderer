@@ -1,9 +1,10 @@
 # Building, testing and integrating BaiserRSXRenderer
 
-BaiserRSXRenderer draws commands from the PS3's graphics chip (the **RSX**) on Direct3D 12, Vulkan or Metal through
-SDL3's GPU API. In a recompiled game, [ps3recomp](https://github.com/sp00nznet/ps3recomp) walks the RSX command buffer
-(the **FIFO**) and passes decoded **methods** (each FIFO command: a method number and its 32-bit argument) to the
-renderer through a callback table (`rsx_raw_hooks`).
+BaiserRSXRenderer draws commands from the PS3's graphics chip (the **RSX**) on Direct3D 12 or Vulkan through SDL3's GPU
+API. On Metal, it skips draws and depth and stencil clears so far. In a recompiled game,
+[ps3recomp](https://github.com/sp00nznet/ps3recomp) walks the RSX command buffer (the **FIFO**) and passes decoded
+**methods** (each FIFO command: a method number and its 32-bit argument) to the renderer through a callback table
+(`rsx_raw_hooks`).
 
 ## Prerequisites
 
@@ -859,9 +860,9 @@ otherwise pixels and data are scrambled. Under `ps3recomp`'s model (not a record
 local memory change nothing the CPU or SPUs see, so the renderer ignores local tiles.
 
 Address translation uses `ps3recomp`'s `rsx_tile_address` formula (MIT, derived from envytools' model, MIT), vendored
-unchanged as `third_party/ps3recomp/rsx_tiling.h` from `ps3recomp` `e85647a` (the renderer uses only `rsx_tile` and
-`rsx_tile_address`). It matches a PS3 hardware dump of tiled main memory at pitch 8192 across banks `0-3` (see
-"Hardware facts" in [docs/plan.md](plan.md)).
+unchanged as `third_party/ps3recomp/rsx_tiling.h` from `ps3recomp` `e85647a` (the renderer uses only `rsx_tile`,
+`rsx_tile_address` and their two constants). It matches a PS3 hardware dump of tiled main memory at pitch 8192 across
+banks `0-3` (see "Hardware facts" in [docs/plan.md](plan.md)).
 
 - **Hook and queueing.** Guest PPU threads call `rsx_raw_hooks.tile` with `(index, location, offset, size, pitch,
   bank)`; a `size` or `pitch` of 0 unbinds that slot, and indices `15` and above are ignored. In `ps3recomp`,
@@ -1399,6 +1400,8 @@ no message:
 
 The renderer prints a one-time warning on `stderr` the first time it skips each of these:
 
+- a flip to a display buffer that was never set, or that is larger than `4096x4096` (ignored), and one to a display
+  buffer that is neither a render target nor readable guest memory (shown as black);
 - a clear of only some colour channels (the depth and stencil part of the clear still runs);
 - a colour clear of `G8B8` or of one of the two wide float formats (one warning for both; the depth and stencil part of
   the clear still runs);

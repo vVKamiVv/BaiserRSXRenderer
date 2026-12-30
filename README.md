@@ -25,7 +25,8 @@ ps3recomp keeps the work that happens before the graphics chip:
 - the walk of the game's RSX command buffer (the FIFO);
 - the labels and semaphores the game waits on.
 
-The renderer receives every RSX method (one FIFO command: a method number and its argument) that this walk decodes.
+The renderer receives every RSX method (one FIFO command: a method number and its argument) that this walk decodes,
+except the semaphore commands that ps3recomp handles itself.
 It is meant to handle the rest:
 - render targets, and keeping them in step with the PS3's memory;
 - textures;
@@ -77,6 +78,7 @@ compression is not done. [docs/building.md](docs/building.md#tiled-main-memory) 
 Still missing from step 2:
 - the `G8B8` colour format and clears of the two float colour formats. Both need facts that only a test on a real
   PS3 can give. Draws into the two float formats work;
+- clears of only some colour channels;
 - doing the work of the RSX's 2D engines (which copy and scale images) and of NV0039 on the GPU. This waits until a
   test on a real PS3 shows how NV3089, the engine that scales images, behaves. Until then, ps3recomp still makes the
   2D engines' copies on the CPU.
@@ -231,7 +233,7 @@ The renderer is tested without any game:
 
 Later steps add two more kinds of test:
 - new synthetic scenes written with PSL1GHT's command writers;
-- [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus), a recomp of Killzone 2, as the first game. Its
+- [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus), a recomp of Killzone 2, as the next game. Its
   frames are to be compared with ps3recomp's live-draw renderer and with RPCS3. Neither reference is pixel-exact, so
   that comparison looks for large differences. The game files come from the tester's own copy of the game. None are
   in this repository, and the tests in it never need them.
