@@ -33,7 +33,8 @@ const brr_policy brr_policy_default = {
     .vp_snapshot = 0,                    /* RPCS3 and ps3recomp run vector then scalar; envytools reads before
                                             writes */
     .vp_end_branch = 0,                  /* RPCS3 interpreter; NV_vertex_program2 continues */
-    .vp_sca_mov_rep = 1,                 /* RPCS3 interpreter, ps3recomp; the scalar unit replicates RCP on the RSX */
+    .vp_sca_mov_rep = 1,                 /* RPCS3 interpreter, and RCP does on the RSX; RPCS3's decompiler and
+                                            ps3recomp keep the swizzle, and no PS3 result for MOV is known */
     .vp_vec_dual = 1,                    /* RPCS3 decompiler and interpreter; inferred only, Mesa never encodes it */
     .vp_vec_mask0_all = 0,               /* inferred from the scalar hardware case (RPCS3 #19778); RPCS3 GetMask xyzw */
     .vp_txl_lod_w = 0,                   /* RPCS3 GLSLCommon.cpp LOD 0; NV_vertex_program3 src0.w */

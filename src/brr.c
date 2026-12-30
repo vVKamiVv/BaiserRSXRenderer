@@ -1150,7 +1150,7 @@ static target* find_target(brr* r, uint32_t location, uint32_t offset)
 /* The layout a surface of `rows` rows of `rbytes` bytes needs, into *layout: one whose rows touch a tile in main memory
  * is held as the RSX sees them, so it is drawn only where its rows fit and their bytes are mapped, for its copy of
  * them to be filled. 0 when it is not drawn, said once when `warn`. shortcut: a swizzled surface over a tile is not
- * coded; nothing seen so far makes one. */
+ * drawn; code it when a game makes one. */
 static int surface_layout(brr* r, uint32_t location, uint32_t offset, uint32_t pitch, uint32_t rbytes, uint32_t rows,
                           int swz, uint8_t* layout, int warn)
 {
@@ -1317,13 +1317,15 @@ typedef struct span_rect {
 } span_rect;
 
 /* A write whose runs make more rectangles than this goes up as their bounding rectangle, so one call can't make the
- * renderer upload millions of times. shortcut: that rectangle may cover pixels the GPU drew and the write didn't. */
+ * renderer upload millions of times. shortcut: that rectangle may cover pixels the GPU drew and the write didn't;
+ * upload the runs from one buffer when a game loses drawn pixels to it. */
 #define BRR_MAX_WRITE_RECTS 64u
 
 /* Rows of the rectangle that hold no pixels the GPU drew come from memory whole, so other writes to them since the
  * last look come too; drawn rows take only the written pixels. Each upload counts towards BRR_MAX_WRITE_RECTS; past
  * it, the rest of the rectangle goes up as written in one upload. shortcut: in a drawn row, and in every row past the
- * cap, earlier writes by something else elsewhere in the row are taken as seen. */
+ * cap, earlier writes by something else elsewhere in the row are taken as seen; keep seen spans, not rows, when a game
+ * shows stale pixels from it. */
 static void upload_written(brr* r, target* t, span_rect* q)
 {
     /* A swizzled target's written pixels lie anywhere in its rows, and a tiled target's rows anywhere in its tile's
@@ -1415,8 +1417,8 @@ static void wrote_into(brr* r, target* t, uint32_t offset, uint32_t pitch, uint3
         uint64_t j0 = (uint64_t)offset + rbytes > t0 ? 0 : (t0 - offset - rbytes) / pitch + 1;
         uint64_t j1 = t1 > offset ? SDL_min((uint64_t)rows, (t1 - offset - 1) / pitch + 1) : 0;
         if (j1 > j0 + 65536u) {
-            /* shortcut: very many short runs count as one run from the first to the last; nothing seen so far
-             * writes that shape. */
+            /* shortcut: very many short runs count as one run from the first to the last; split them
+             * when a game writes that shape. */
             const uint64_t lo = SDL_max(offset + j0 * pitch, t0), hi = SDL_min(offset + (j1 - 1) * pitch + rbytes, t1);
             if (lo < hi) written_bytes(r, t, lo - t0, hi - t0, &q);
             j1 = j0;
