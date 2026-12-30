@@ -20,6 +20,13 @@ moves. Ports that do not select BaiserRSXRenderer do not need them.
 `libs/video/rsx_raw_hooks.h` is a byte-for-byte copy of
 [include/brr/rsx_raw_hooks.h](../include/brr/rsx_raw_hooks.h), under the MIT licence like ps3recomp.
 
+## What a port must ship
+
+The renderer compiles the game's shaders at run time, so a port must ship two more files in the folder of its own
+executable: `brr_shader_compiler.exe`, which the build makes, and `dxcompiler.dll` from DXC, with DXC's licence files.
+Without the two, the renderer skips every draw. "From a program to a host shader" in
+[docs/building.md](../docs/building.md) has the details.
+
 ## Applying the patches
 
 From any directory, apply both patches to a `ps3recomp` checkout at `e85647a33ce5f9391788f0e3f52ab395a7fe6a89`:

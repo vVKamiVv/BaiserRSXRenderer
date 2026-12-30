@@ -239,7 +239,10 @@ The standalone test suite runs these CTest cases (each `scene_*` test writes its
   - tiled `NV0039` copies and captures: copies into, out of, within and across the end of a tile, lines copied upwards
     with stride 4, and a copy into a cleared tiled target; plus recording a capture of a tiled target's load and
     checking that `BRR_REC_TILE` precedes the first method and `BRR_REC_MEMORY` covers every guest byte under the
-    target.
+    target;
+  - captures of guest memory that is committed only when touched (on Windows; elsewhere, of ordinary memory): a 256 KiB
+    `BRR_REC_MEMORY` record holds the written bytes, and zeros where nothing was written, and the record after it is
+    intact.
 - **`capture_bad_record`**: a crafted capture whose `BRR_REC_MEMORY` byte count (`0xFFFFFFFD`) wraps to 0 when rounded
   up in 32 bits; `brr_replay` must reject it with `"is cut short"`.
 - **`capture_far_record`**: a crafted capture with a 4-byte `BRR_REC_MEMORY` record at offset `0xFFFFFFFC` in local
@@ -428,6 +431,11 @@ watch, every check reads memory, so these captures grow by that much for each ta
 To record a capture when running `ps3recomp_host` or a game port linked with `baiser_rsx_ps3recomp`, set the
 `BRR_CAPTURE` environment variable to the output path before starting the program (for example,
 `BRR_CAPTURE=frame.brrc`).
+
+Guest memory is copied into the file 64 KiB at a time through a buffer of the renderer's own. A port may commit guest
+memory only when an exception handler sees it touched, and on Windows a file write straight from such a page can fail
+without calling the handler. When a write to the file fails, for example because the disk is full, the renderer prints
+`[brr] capture write failed; stopping capture` and records nothing more.
 
 From C code, `brr_desc.capture_path` (in [include/brr/brr.h](../include/brr/brr.h)) controls recording:
 
@@ -1027,7 +1035,8 @@ To compile the text with DXC (`src/dxc.h`):
   working directory or on `PATH` is never run. Without them, the renderer prints
   `[brr] nothing can be drawn without the shader compiler: ...` once and skips every draw; clears and flips still work.
   The build puts both beside the tests on Windows. A port takes `brr_shader_compiler` from the build and
-  `dxcompiler.dll` from DXC's GitHub release or the Vulkan SDK (the Windows SDK's copy cannot produce SPIR-V).
+  `dxcompiler.dll` from DXC's GitHub release or the Vulkan SDK (the Windows SDK's copy cannot produce SPIR-V). It should
+  ship DXC's three licence files too (see "Credit and copied third-party code" in [docs/plan.md](plan.md)).
 - **Starting the helper.** Call `brr_dxc_open(limit_ms)` to start one `brr_shader_compiler` process with a per-compile
   time limit of `limit_ms` milliseconds (`BRR_DXC_LIMIT_MS` is 30 s, the renderer's limit). Each thread needs its own
   `brr_dxc` handle, and the helper stays alive between compiles until `brr_dxc_close`. Start-up itself has a 30 s limit

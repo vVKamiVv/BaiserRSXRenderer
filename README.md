@@ -5,14 +5,15 @@ A GPU renderer for PS3 static recompilations built on
 RSX) to draw, on Direct3D 12, Vulkan or Metal through SDL3's GPU API. It is the PS3 sibling of
 [BaiserPortableRenderer](https://github.com/vVKamiVv/BaiserPortableRenderer), which does the same for PSP recomps.
 
-> **Early stage: no game has been drawn yet, only this project's own test pictures.** Step 1 of
-> [docs/plan.md](docs/plan.md), the first five parts of step 2 and the first three parts of step 3 are done. The
-> renderer draws shapes with the game's own shaders (small programs that run on the graphics chip), which it
-> translates for the computer's GPU. Textures come in step 4. Until then, every texture reads as plain white, so a
-> game does not look right. The renderer also fills render targets (the images the RSX draws into) with one colour,
-> depth or stencil value (a clear), keeps them in step with the PS3's memory (tiled memory too), makes the RSX's
-> plain memory-to-memory copies, and shows finished frames on screen. The plan also lists the gaps in ps3recomp's
-> renderers that this renderer is meant to close.
+> **Early stage: no game looks right yet.** A first game, the [Hyperdimension Neptunia
+> recomp](https://github.com/vVKamiVv/HyperdimensionNeptunia), starts up and draws its first frames with this
+> renderer. Step 1 of [docs/plan.md](docs/plan.md), the first five parts of step 2 and the first three parts of step 3
+> are done. The renderer draws shapes with the game's own shaders (small programs that run on the graphics chip),
+> which it translates for the computer's GPU. Textures come in step 4. Until then, every texture reads as plain white,
+> so a game does not look right. The renderer also fills render targets (the images the RSX draws into) with one
+> colour, depth or stencil value (a clear), keeps them in step with the PS3's memory (tiled memory too), makes the
+> RSX's plain memory-to-memory copies, and shows finished frames on screen. The plan also lists the gaps in
+> ps3recomp's renderers that this renderer is meant to close.
 
 **No game data is in this repository.** The renderer only draws the commands a recompiled game sends it at run time.
 Its tests use no game files.
@@ -144,7 +145,8 @@ nowhere else:
   it together with the renderer. Copy it from the renderer's part of the build folder;
 - `dxcompiler.dll`, which is DXC itself. A port's build does not download it. Take it from `dxc_2026_11_26.zip` in
   [DXC's release `v1.10.2611`](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611), which the
-  tests use too. The 64-bit x86 file is in the folder `bin/x64`, the arm64 one in `bin/arm64`.
+  tests use too. The 64-bit x86 file is in the folder `bin/x64`, the arm64 one in `bin/arm64`. Ship the zip's three
+  licence files with it: `LICENCE-MIT.txt`, `LICENSE-LLVM.txt` and `LICENSE-MS.txt`.
 
 If one of the two is missing, the renderer prints a message and skips every draw. Clears still work, and frames are
 still shown.
@@ -256,7 +258,8 @@ BaiserRSXRenderer is under the [Mozilla Public License 2.0](LICENSE).
   [docs/plan.md](docs/plan.md#credit-and-copied-third-party-code) has the details.
 - [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) (MIT), a recomp of Killzone 2: its patches to
   ps3recomp showed how to do occlusion queries, write-back of only the render targets the SPUs read, and pipelines
-  loaded at start-up. Code comments name the patch behind each idea that is reused.
+  loaded at start-up. None of its code is here. A code comment will name the patch
+  behind each idea when it is reused; so far, none has been.
 - [PSL1GHT](https://github.com/ps3dev/PSL1GHT) (MIT): the RSX command writers and the `cgcomp` assembler used to write
   test scenes. The program tests hold words that `cgcomp` assembled from this repository's own test programs.
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa)'s nv30 driver (MIT): a reference for the NV40 shader encoding, the

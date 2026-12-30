@@ -4,7 +4,7 @@
 
 ### Added
 
-- The repository: licence, README and plan. No code yet.
+- The repository: licence, README and plan.
 - Plan: the design from the research step. It covers the hook-table patches for ps3recomp, SDL3 workarounds,
   correct-by-default memory sync, new shader translators and testing without a game.
 - Skeleton (step 1 of the plan):
@@ -284,3 +284,9 @@
   - tests: `draw` (`brr_draw_test`, Windows only, needs a GPU) draws through the hooks and compares pictures with ones
     worked out in the test. `draw_state` (`brr_draw_state_test`, no GPU) checks vertex formats, primitives and draw
     registers. The golden scene `draw` (Windows only) replays a capture with two draws.
+
+### Fixed
+
+- Captures: guest memory that a port commits only when it is touched is now recorded whole. Before, a file write
+  straight from such memory could fail on Windows and leave a broken capture without a message. A failed write now
+  stops the recording with a message. The `memory` test checks a capture of such memory.
