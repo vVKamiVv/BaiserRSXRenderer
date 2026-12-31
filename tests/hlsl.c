@@ -8,6 +8,7 @@
 #include "dxc.h"
 #include "dxc_pipe.h"
 #include "hlsl.h"
+#include "pipeline.h"
 #include "programs_cgcomp.h"
 
 #include <SDL3/SDL.h>
@@ -1395,6 +1396,116 @@ static void test_refusals(void)
     brr_prog_free(&p);
 }
 
+static void check_pipeline(brr_pipelines* c, const brr_shader* vs, const brr_shader* fs, SDL_GPUCullMode cull)
+{
+    brr_pipeline_key key;
+    SDL_zero(key);
+    key.vs = vs;
+    key.fs = fs;
+    key.corners = 3;
+    key.ncolor = 1;
+    key.color[0] = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    key.state.raster.cull_mode = cull;
+    CHECK(vs && vs->gpu && fs && fs->gpu && brr_pipeline_get(c, &key), "pipeline with cull mode %d", (int)cull);
+}
+
+static void test_pipeline_lru(void)
+{
+    brr_pipelines* c = brr_pipelines_open(g_dev);
+    CHECK(c, "open pipeline cache");
+    if (!c) return;
+
+    reset();
+    store s = {0};
+    code f = {0};
+    brr_prog vp, fp1, fp2;
+    position(&s);
+    vend(&s);
+    const int v = brr_vp_decode(&vp, s.w[0], 0, &brr_policy_default);
+    movk(&f, DR(0), 0.25f, 0, 0, 1);
+    const int a = decode_fp(&fp1, &f);
+    /* Changing only the inline constant would leave the canonical stream unchanged. */
+    SDL_zero(f);
+    movk(&f, DR(0), 0.25f, 0, 0, 1);
+    op(&f, 0x03, DR(0), R(0), R(0), 0);
+    const int b = decode_fp(&fp2, &f);
+    CHECK(!v && !a && !b, "cache test programs decode");
+    if (v || a || b) goto done;
+
+    brr_pipelines_stats before, after;
+    brr_pipelines_set_limits(c, 2, 0);
+    const brr_shader* vs = brr_shader_get(c, &vp, &g.key);
+    const brr_shader* fs1 = brr_shader_get(c, &fp1, &g.key);
+    check_pipeline(c, vs, fs1, SDL_GPU_CULLMODE_NONE);
+    check_pipeline(c, vs, fs1, SDL_GPU_CULLMODE_FRONT);
+    check_pipeline(c, vs, fs1, SDL_GPU_CULLMODE_BACK);
+    check_pipeline(c, vs, fs1, SDL_GPU_CULLMODE_NONE);
+    brr_pipelines_stats_get(c, &before);
+    CHECK(before.npipelines == 3 && before.pipeline_misses == 3, "three distinct pipelines before trimming");
+    brr_pipelines_trim(c);
+    brr_pipelines_stats_get(c, &after);
+    CHECK(after.npipelines == 2, "trim stops at the pipeline limit");
+    check_pipeline(c, vs, fs1, SDL_GPU_CULLMODE_NONE);
+    check_pipeline(c, vs, fs1, SDL_GPU_CULLMODE_BACK);
+    brr_pipelines_stats_get(c, &after);
+    CHECK(after.pipeline_misses == before.pipeline_misses, "both recent pipelines hit");
+    check_pipeline(c, vs, fs1, SDL_GPU_CULLMODE_FRONT);
+    brr_pipelines_stats_get(c, &after);
+    CHECK(after.pipeline_misses == before.pipeline_misses + 1, "only the front-culling pipeline missed");
+
+    /* Leave a single pipeline for FS1 and measure the exact budget for its two shaders. */
+    brr_pipelines_set_limits(c, 1, 0);
+    brr_pipelines_trim(c);
+    brr_pipelines_stats_get(c, &before);
+    CHECK(before.npipelines == 1 && before.nshaders == 2, "pipeline trimming keeps both shaders");
+    const uint32_t budget = before.shader_bytes;
+    const brr_shader* fs2 = brr_shader_get(c, &fp2, &g.key);
+    check_pipeline(c, vs, fs2, SDL_GPU_CULLMODE_NONE);
+    check_pipeline(c, vs, fs2, SDL_GPU_CULLMODE_BACK);
+    check_pipeline(c, vs, fs1, SDL_GPU_CULLMODE_FRONT);
+    CHECK(brr_shader_get(c, &vp, &g.key), "touch VS before FS2");
+    CHECK(brr_shader_get(c, &fp2, &g.key), "touch FS2");
+    CHECK(brr_shader_get(c, &vp, &g.key), "touch VS before FS1");
+    CHECK(brr_shader_get(c, &fp1, &g.key), "touch FS1");
+    brr_pipelines_stats_get(c, &before);
+    CHECK(before.nshaders == 3 && before.npipelines == 3 && before.shader_bytes > budget, "FS2 exceeds the budget");
+    brr_pipelines_set_limits(c, 0, budget);
+    brr_pipelines_trim(c);
+    brr_pipelines_stats_get(c, &after);
+    CHECK(after.nshaders == 2 && after.shader_bytes == budget, "trim stops at the shader byte limit");
+    CHECK(after.npipelines == 1, "both pipelines that use FS2 were removed");
+    vs = brr_shader_get(c, &vp, &g.key);
+    fs1 = brr_shader_get(c, &fp1, &g.key);
+    check_pipeline(c, vs, fs1, SDL_GPU_CULLMODE_FRONT);
+    brr_pipelines_stats_get(c, &after);
+    CHECK(after.shader_misses == before.shader_misses && after.pipeline_misses == before.pipeline_misses,
+          "VS, FS1 and their pipeline hit");
+    fs2 = brr_shader_get(c, &fp2, &g.key);
+    check_pipeline(c, vs, fs2, SDL_GPU_CULLMODE_NONE);
+    check_pipeline(c, vs, fs2, SDL_GPU_CULLMODE_BACK);
+    brr_pipelines_stats_get(c, &after);
+    CHECK(after.shader_misses == before.shader_misses + 1 && after.pipeline_misses == before.pipeline_misses + 2,
+          "FS2 and both dependent pipelines were rebuilt");
+    CHECK(after.shader_bytes == before.shader_bytes, "rebuilding FS2 restores the original byte count");
+
+    brr_pipelines_set_limits(c, 0, 0);
+    brr_pipelines_trim(c);
+    brr_pipelines_stats_get(c, &after);
+    CHECK(after.nshaders == 3 && after.npipelines == 3, "restoring both defaults keeps all entries");
+
+    /* VS was looked up before both fragment shaders and is shared by all three pipelines. */
+    brr_pipelines_set_limits(c, 0, after.shader_bytes - 1);
+    brr_pipelines_trim(c);
+    brr_pipelines_stats_get(c, &after);
+    CHECK(after.nshaders == 2 && !after.npipelines, "evicting VS removes every dependent pipeline");
+
+done:
+    brr_pipelines_close(c);
+    brr_prog_free(&vp);
+    brr_prog_free(&fp1);
+    brr_prog_free(&fp2);
+}
+
 static uint32_t rnd(void)
 {
     static uint32_t s = 1;
@@ -1761,6 +1872,7 @@ int main(void)
         return 1;
     }
     test_refusals();
+    test_pipeline_lru();
     test_fp_ops();
     test_fp_packs();
     test_fp_results();

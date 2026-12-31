@@ -144,7 +144,7 @@ if(BRR_BUILD_TESTS)
             set(_dxc_arch x64)
         endif()
         add_executable(brr_hlsl_test tests/hlsl.c)
-        target_link_libraries(brr_hlsl_test PRIVATE baiser_rsx)
+        target_link_libraries(brr_hlsl_test PRIVATE baiser_rsx brr_rsx_dispatch)
         target_include_directories(brr_hlsl_test PRIVATE src)
         brr_warnings(brr_hlsl_test)
         add_custom_command(TARGET brr_shader_compiler POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different

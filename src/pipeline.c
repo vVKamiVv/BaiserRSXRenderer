@@ -7,6 +7,7 @@
 
 typedef struct shader_entry {
     struct shader_entry* next;
+    struct shader_entry *lru_prev, *lru_next;
     uint64_t id;
     brr_hlsl_key key;
     int stage;
@@ -17,6 +18,7 @@ typedef struct shader_entry {
 
 typedef struct pipeline_entry {
     struct pipeline_entry* next;
+    struct pipeline_entry *lru_prev, *lru_next;
     brr_pipeline_key key;
     SDL_GPUGraphicsPipeline* gpu;
 } pipeline_entry;
@@ -36,8 +38,27 @@ struct brr_pipelines {
     brr_dxc* dxc;
     shader_entry* shaders[BUCKETS];
     pipeline_entry* pipelines[BUCKETS];
-    uint32_t npipelines, shader_bytes;
+    shader_entry *shader_head, *shader_tail;
+    pipeline_entry *pipeline_head, *pipeline_tail;
+    uint32_t max_pipelines, max_shader_bytes;
+    uint32_t nshaders, npipelines, shader_bytes;
+    uint32_t shader_misses, pipeline_misses;
 };
+
+void brr_pipelines_set_limits(brr_pipelines* c, uint32_t max_pipelines, uint32_t max_shader_bytes)
+{
+    c->max_pipelines = max_pipelines ? max_pipelines : MAX_PIPELINES;
+    c->max_shader_bytes = max_shader_bytes ? max_shader_bytes : MAX_SHADER_BYTES;
+}
+
+void brr_pipelines_stats_get(const brr_pipelines* c, brr_pipelines_stats* out)
+{
+    out->nshaders = c->nshaders;
+    out->npipelines = c->npipelines;
+    out->shader_bytes = c->shader_bytes;
+    out->shader_misses = c->shader_misses;
+    out->pipeline_misses = c->pipeline_misses;
+}
 
 brr_pipelines* brr_pipelines_open(SDL_GPUDevice* dev)
 {
@@ -45,39 +66,128 @@ brr_pipelines* brr_pipelines_open(SDL_GPUDevice* dev)
     if (!c) return NULL;
     c->dev = dev;
     c->spirv = (SDL_GetGPUShaderFormats(dev) & SDL_GPU_SHADERFORMAT_SPIRV) != 0;
+    brr_pipelines_set_limits(c, 0, 0);
     return c;
 }
 
-/* SDL keeps those that command buffers still use until they complete. */
-static void drop_pipelines(brr_pipelines* c)
+static uint32_t shader_entry_bytes(uint32_t ncanon)
 {
+    return ncanon * (uint32_t)sizeof(uint32_t) + SHADER_BYTES;
+}
+
+static uint32_t pipeline_bucket(const brr_pipeline_key* key)
+{
+    uint64_t h = 0xcbf29ce484222325ull; /* FNV-1a 64 */
+    for (size_t i = 0; i < sizeof *key; i++)
+        h = (h ^ ((const uint8_t*)key)[i]) * 0x100000001b3ull;
+    return (uint32_t)(h % BUCKETS);
+}
+
+static void unlink_shader(brr_pipelines* c, shader_entry* e)
+{
+    if (e->lru_prev) e->lru_prev->lru_next = e->lru_next;
+    else c->shader_head = e->lru_next;
+    if (e->lru_next) e->lru_next->lru_prev = e->lru_prev;
+    else c->shader_tail = e->lru_prev;
+}
+
+static void promote_shader(brr_pipelines* c, shader_entry* e)
+{
+    if (e == c->shader_head) return;
+    if (e->lru_prev) unlink_shader(c, e);
+    e->lru_prev = NULL;
+    e->lru_next = c->shader_head;
+    if (c->shader_head) c->shader_head->lru_prev = e;
+    else c->shader_tail = e;
+    c->shader_head = e;
+}
+
+static void unlink_pipeline(brr_pipelines* c, pipeline_entry* e)
+{
+    if (e->lru_prev) e->lru_prev->lru_next = e->lru_next;
+    else c->pipeline_head = e->lru_next;
+    if (e->lru_next) e->lru_next->lru_prev = e->lru_prev;
+    else c->pipeline_tail = e->lru_prev;
+}
+
+static void promote_pipeline(brr_pipelines* c, pipeline_entry* e)
+{
+    if (e == c->pipeline_head) return;
+    if (e->lru_prev) unlink_pipeline(c, e);
+    e->lru_prev = NULL;
+    e->lru_next = c->pipeline_head;
+    if (c->pipeline_head) c->pipeline_head->lru_prev = e;
+    else c->pipeline_tail = e;
+    c->pipeline_head = e;
+}
+
+/* SDL keeps resources used by pending command buffers until they complete. */
+static void free_pipeline(brr_pipelines* c, pipeline_entry* e)
+{
+    if (e->gpu) SDL_ReleaseGPUGraphicsPipeline(c->dev, e->gpu);
+    SDL_free(e);
+}
+
+static void free_shader(brr_pipelines* c, shader_entry* e)
+{
+    if (e->sh.gpu) SDL_ReleaseGPUShader(c->dev, e->sh.gpu);
+    SDL_free(e->canon);
+    SDL_free(e);
+}
+
+static void evict_pipeline(brr_pipelines* c, pipeline_entry* e)
+{
+    pipeline_entry** link = &c->pipelines[pipeline_bucket(&e->key)];
+    while (*link != e) link = &(*link)->next;
+    *link = e->next;
+    unlink_pipeline(c, e);
+    c->npipelines--;
+    free_pipeline(c, e);
+}
+
+static void evict_shader(brr_pipelines* c, shader_entry* e)
+{
+    /* A new shader could reuse this address and match a stale pipeline key. */
     for (uint32_t i = 0; i < BUCKETS; i++)
-        for (pipeline_entry* e; (e = c->pipelines[i]) != NULL;) {
-            c->pipelines[i] = e->next;
-            if (e->gpu) SDL_ReleaseGPUGraphicsPipeline(c->dev, e->gpu);
-            SDL_free(e);
+        for (pipeline_entry* p = c->pipelines[i], *next; p; p = next) {
+            next = p->next;
+            if (p->key.vs == &e->sh || p->key.fs == &e->sh) evict_pipeline(c, p);
         }
-    c->npipelines = 0;
+    shader_entry** link = &c->shaders[e->id % BUCKETS];
+    while (*link != e) link = &(*link)->next;
+    *link = e->next;
+    unlink_shader(c, e);
+    c->nshaders--;
+    c->shader_bytes -= shader_entry_bytes(e->ncanon);
+    free_shader(c, e);
 }
 
 /* The pipelines go first: their keys point at the shaders. */
 static void drop_all(brr_pipelines* c)
 {
-    drop_pipelines(c);
+    for (uint32_t i = 0; i < BUCKETS; i++)
+        for (pipeline_entry* e; (e = c->pipelines[i]) != NULL;) {
+            c->pipelines[i] = e->next;
+            free_pipeline(c, e);
+        }
+    c->pipeline_head = c->pipeline_tail = NULL;
+    c->npipelines = 0;
     for (uint32_t i = 0; i < BUCKETS; i++)
         for (shader_entry* e; (e = c->shaders[i]) != NULL;) {
             c->shaders[i] = e->next;
-            if (e->sh.gpu) SDL_ReleaseGPUShader(c->dev, e->sh.gpu);
-            SDL_free(e->canon);
-            SDL_free(e);
+            free_shader(c, e);
         }
+    c->shader_head = c->shader_tail = NULL;
+    c->nshaders = 0;
     c->shader_bytes = 0;
 }
 
 void brr_pipelines_trim(brr_pipelines* c)
 {
-    if (c->shader_bytes >= MAX_SHADER_BYTES) drop_all(c);
-    if (c->npipelines >= MAX_PIPELINES) drop_pipelines(c);
+    while (c->shader_bytes > c->max_shader_bytes && c->shader_tail)
+        evict_shader(c, c->shader_tail);
+    while (c->npipelines > c->max_pipelines && c->pipeline_tail)
+        evict_pipeline(c, c->pipeline_tail);
 }
 
 void brr_pipelines_close(brr_pipelines* c)
@@ -144,9 +254,12 @@ const brr_shader* brr_shader_get(brr_pipelines* c, const brr_prog* p, const brr_
     shader_entry** head = &c->shaders[p->id % BUCKETS];
     for (shader_entry* e = *head; e; e = e->next)
         if (e->id == p->id && e->stage == p->stage && e->ncanon == p->ncanon && !memcmp(&e->key, &k, sizeof k) &&
-            !memcmp(e->canon, p->canon, p->ncanon * sizeof *p->canon))
+            !memcmp(e->canon, p->canon, p->ncanon * sizeof *p->canon)) {
+            promote_shader(c, e);
             return &e->sh;
+        }
 
+    c->shader_misses++;
     if (!c->dxc && !c->dxc_failed) {
         c->dxc = brr_dxc_open(BRR_DXC_LIMIT_MS);
         c->dxc_failed = !c->dxc;
@@ -159,7 +272,6 @@ const brr_shader* brr_shader_get(brr_pipelines* c, const brr_prog* p, const brr_
         return NULL;
     }
     memcpy(canon, p->canon, p->ncanon * sizeof *canon);
-    c->shader_bytes += p->ncanon * (uint32_t)sizeof *canon + SHADER_BYTES;
     e->id = p->id;
     e->stage = p->stage;
     e->ncanon = p->ncanon;
@@ -175,6 +287,9 @@ const brr_shader* brr_shader_get(brr_pipelines* c, const brr_prog* p, const brr_
     }
     e->next = *head;
     *head = e;
+    promote_shader(c, e);
+    c->nshaders++;
+    c->shader_bytes += shader_entry_bytes(e->ncanon);
     return &e->sh;
 }
 
@@ -218,20 +333,22 @@ static SDL_GPUGraphicsPipeline* create(SDL_GPUDevice* dev, const brr_pipeline_ke
 
 SDL_GPUGraphicsPipeline* brr_pipeline_get(brr_pipelines* c, const brr_pipeline_key* key)
 {
-    uint64_t h = 0xcbf29ce484222325ull; /* FNV-1a 64 */
-    for (size_t i = 0; i < sizeof *key; i++)
-        h = (h ^ ((const uint8_t*)key)[i]) * 0x100000001b3ull;
-    pipeline_entry** head = &c->pipelines[h % BUCKETS];
+    pipeline_entry** head = &c->pipelines[pipeline_bucket(key)];
     for (pipeline_entry* e = *head; e; e = e->next)
-        if (!memcmp(&e->key, key, sizeof *key)) return e->gpu;
+        if (!memcmp(&e->key, key, sizeof *key)) {
+            promote_pipeline(c, e);
+            return e->gpu;
+        }
 
+    c->pipeline_misses++;
     pipeline_entry* e = SDL_calloc(1, sizeof *e);
     if (!e) return NULL;
-    c->npipelines++;
     memcpy(&e->key, key, sizeof *key);
     e->gpu = create(c->dev, key);
     if (!e->gpu) fprintf(stderr, "[brr] draws with one pipeline are skipped: %s\n", SDL_GetError());
     e->next = *head;
     *head = e;
+    promote_pipeline(c, e);
+    c->npipelines++;
     return e->gpu;
 }

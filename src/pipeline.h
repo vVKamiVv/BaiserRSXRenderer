@@ -30,9 +30,18 @@ typedef struct brr_pipeline_key {
 brr_pipelines* brr_pipelines_open(SDL_GPUDevice* dev);
 void brr_pipelines_close(brr_pipelines* c);
 
-/* Called before a draw's first lookup: when too much is kept, drops it, with all that earlier lookups returned.
- * shortcut: everything goes at once; drop only what was not used lately when a game reaches the limits. */
+/* Call before a draw's first lookup. Trimming evicts the least recently used entries over the limits.
+ * Evicting a shader invalidates pointers to it and releases every pipeline that depends on it. */
 void brr_pipelines_trim(brr_pipelines* c);
+
+typedef struct brr_pipelines_stats {
+    uint32_t nshaders, npipelines, shader_bytes;
+    uint32_t shader_misses, pipeline_misses;
+} brr_pipelines_stats;
+
+/* Tests can lower either limit. Zero restores that limit's default. */
+void brr_pipelines_set_limits(brr_pipelines* c, uint32_t max_pipelines, uint32_t max_shader_bytes);
+void brr_pipelines_stats_get(const brr_pipelines* c, brr_pipelines_stats* out);
 
 /* The shader for a program, compiled at its first use: the caller waits for that. Fields of `key` the program does not
  * depend on make no second shader. NULL when memory runs out. */

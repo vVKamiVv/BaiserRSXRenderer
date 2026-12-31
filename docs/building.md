@@ -1342,9 +1342,10 @@ offset reaches the host unchanged, in the host's own units.
   shader.
 - **The pipeline cache.** A pipeline is looked up by its shaders, its state and the formats of its targets. If one can't
   be made, the renderer prints `[brr] draws with one pipeline are skipped: <reason>` once for that pipeline.
-- **When too much is kept.** At 4096 pipelines, all pipelines are dropped. At 128 MiB of programs, all shaders and
-  pipelines are dropped; each shader counts as the size of its program's canonical stream plus 16 KiB for what the
-  driver may keep. Dropped ones, failures included, are made again when a draw needs them.
+- **When too much is kept.** Before the next draw, if the shader cache exceeds 128 MiB, the renderer drops the least
+  recently used shaders and every pipeline that uses them. If more than 4096 pipelines remain, it drops the least
+  recently used pipelines. Each shader counts as the size of its program's canonical stream plus 16 KiB for what the
+  driver may keep. A draw that needs a dropped entry creates it again, retrying any cached failure.
 
 #### Limits of a draw
 
