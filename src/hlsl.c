@@ -567,30 +567,28 @@ static void put_body(em* e)
 
 /* ---- the shader around the program ---- */
 
-static void put_samplers(em* e, brr_hlsl* out)
+static void put_samplers(em* e, const brr_hlsl* out)
 {
     static const char* const k_type[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
     const unsigned set = e->p->stage == BRR_VERTEX ? 0 : 2;
-    for (uint32_t u = 0; u < 16; u++) {
-        if (!(e->p->tex_units >> u & 1u))
-            continue;
-        const unsigned n = out->nsampler;
+    for (unsigned n = 0; n < out->nsampler; n++) {
+        const unsigned u = out->unit[n];
         const int cmp = is_shadow(e, u);
         put(e, "[[vk::combinedImageSampler]] [[vk::binding(%u, %u)]] %s<%s> t%u : register(t%u, space%u);\n", n, set,
             k_type[e->key->tex_dim[u] & 3], cmp ? "float" : "float4", n, n, set);
         put(e, "[[vk::combinedImageSampler]] [[vk::binding(%u, %u)]] %s s%u : register(s%u, space%u);\n", n, set,
             cmp ? "SamplerComparisonState" : "SamplerState", n, n, set);
-        out->unit[out->nsampler++] = (uint8_t)u;
     }
 }
 
 /* Constant n is k<n / BRR_HLSL_CBUF>[n % BRR_HLSL_CBUF], in uniform buffer 1 + n / BRR_HLSL_CBUF. */
-static void put_constants(em* e, uint32_t count, brr_hlsl* out)
+static void put_constants(em* e, const brr_hlsl* out)
 {
     const unsigned set = e->p->stage == BRR_VERTEX ? 1 : 3;
-    out->nuniform = 1;
-    for (uint32_t n = 0; n < count; n += BRR_HLSL_CBUF, out->nuniform++) {
-        const unsigned b = out->nuniform, size = count - n < BRR_HLSL_CBUF ? count - n : BRR_HLSL_CBUF;
+    const unsigned count = e->p->stage == BRR_VERTEX ? BRR_HLSL_VS_CONSTS : e->p->nconst;
+    for (unsigned b = 1; b < out->nuniform; b++) {
+        const unsigned left = count - (b - 1) * BRR_HLSL_CBUF;
+        const unsigned size = left < BRR_HLSL_CBUF ? left : BRR_HLSL_CBUF;
         put(e, "[[vk::binding(%u, %u)]] cbuffer Constants%u : register(b%u, space%u) { float4 k%u[%u]; };\n", b, set, b,
             b, set, b - 1, size);
     }
@@ -624,7 +622,7 @@ static void put_vertex(em* e, brr_hlsl* out)
     const brr_prog* p = e->p;
     const int indexed = reads_file(p, BRR_FILE_INPUT, BRR_SRC_INDEXED); /* then every bit of inputs is set */
     put_samplers(e, out);
-    put_constants(e, reads_file(p, BRR_FILE_CONST, 0) ? BRR_HLSL_VS_CONSTS : 0, out);
+    put_constants(e, out);
     if (p->flags & BRR_PF_CONST_INDEXED)
         put(e, "float4 c_at(int n) { const uint u = uint(n); return u & 256u ? k1[u & 255u] : k0[u & 255u]; }\n");
     put(e, e->pol->vp_mul_zero
@@ -722,7 +720,7 @@ static void put_fragment(em* e, brr_hlsl* out)
     if (depth)
         e->r |= 2;
     put_samplers(e, out);
-    put_constants(e, p->nconst, out);
+    put_constants(e, out);
     put(e, e->pol->fp16_trunc
                ? "precise float4 f16(float4 x) {\n"
                  "  const uint4 u = asuint(x), m = u & 0x7fffffffu, s = u & 0x80000000u;\n"
@@ -772,13 +770,26 @@ static void put_fragment(em* e, brr_hlsl* out)
     put(e, "}\n");
 }
 
-int brr_hlsl_emit(brr_hlsl* out, const brr_prog* p, const brr_hlsl_key* key, const brr_hlsl_policy* policy)
+int brr_hlsl_layout(brr_hlsl* out, const brr_prog* p)
 {
     memset(out, 0, sizeof *out);
     if (p->flags & (BRR_PF_INDIRECT | BRR_PF_UNKNOWN | BRR_PF_INVALID | BRR_PF_UNSTRUCTURED))
         return BRR_HLSL_REFUSED;
     if (p->nins > BRR_HLSL_MAX_INS || (p->stage == BRR_FRAGMENT && p->nconst > BRR_HLSL_FS_CONSTS))
         return BRR_HLSL_TOO_LONG;
+    for (unsigned u = 0; u < 16; u++)
+        if (p->tex_units >> u & 1u) out->unit[out->nsampler++] = (uint8_t)u;
+    /* Vertex indexing can reach either bank even when there are no direct constant reads. */
+    uint32_t count = p->nconst;
+    if (p->stage == BRR_VERTEX) count = reads_file(p, BRR_FILE_CONST, 0) ? BRR_HLSL_VS_CONSTS : 0;
+    out->nuniform = 1u + (count + BRR_HLSL_CBUF - 1u) / BRR_HLSL_CBUF;
+    return BRR_HLSL_OK;
+}
+
+int brr_hlsl_emit(brr_hlsl* out, const brr_prog* p, const brr_hlsl_key* key, const brr_hlsl_policy* policy)
+{
+    const int result = brr_hlsl_layout(out, p);
+    if (result) return result;
     em e;
     memset(&e, 0, sizeof e);
     e.p = p;

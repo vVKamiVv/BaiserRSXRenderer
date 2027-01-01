@@ -7,8 +7,8 @@ RSX) to draw, on Direct3D 12, Vulkan or Metal through SDL3's GPU API. It is the 
 
 > **Early stage: no game looks right yet.** A first game, the [Hyperdimension Neptunia
 > recomp](https://github.com/vVKamiVv/HyperdimensionNeptunia), starts up and draws its first frames with this
-> renderer. Step 1 of [docs/plan.md](docs/plan.md), the first five parts of step 2 and the first three parts of step 3
-> are done. The renderer draws shapes with the game's own shaders (small programs that run on the graphics chip),
+> renderer. Step 1 of [docs/plan.md](docs/plan.md) and the first five parts of step 2 are done. Step 3 now includes
+> a disk cache. The renderer draws shapes with the game's own shaders (small programs that run on the graphics chip),
 > which it translates for the computer's GPU. Textures come in step 4. Until then, every texture reads as plain white,
 > so a game does not look right. The renderer also fills render targets (the images the RSX draws into) with one
 > colour, depth or stencil value (a clear), keeps them in step with the PS3's memory (tiled memory too), makes the
@@ -102,8 +102,9 @@ A game does not look right yet. Every texture reads as plain white until step 4 
 no effect yet, such as the alpha test, with which a game leaves out see-through pixels, and draws to a few kinds of
 surface are skipped. [docs/building.md](docs/building.md#not-implemented-yet) has the full list.
 
-The first time a game draws with a program, the game waits until that program is translated. The renderer keeps the
-finished shader in memory for later draws, but not on disk. So the game waits again the next time it is started.
+The first draw with a new program waits for translation. The renderer keeps the finished shader in memory.
+Set `BRR_SHADER_CACHE` to a private directory to [reuse compiled shaders](docs/building.md#shaders-and-pipelines)
+across runs. The disk cache is off by default.
 
 DXC has no way to stop a compile, and a shader built to be slow can keep it busy for about a quarter of an hour. So
 the renderer's code does not load DXC into the game. It starts the helper program, `brr_shader_compiler`, which runs
@@ -127,7 +128,6 @@ More about how the renderer handles the game's programs:
 
 Still to come in step 3 ([docs/plan.md](docs/plan.md#order-of-the-work) has the full list):
 - a stand-in shader, which draws until DXC has finished the real one, so that the game doesn't have to wait;
-- a disk cache, which stores the finished shaders for the next time the game is started;
 - the draw settings and kinds of surface that draws don't handle yet.
 
 Textures come in step 4, and the rest in later steps.
@@ -150,8 +150,8 @@ nowhere else:
   tests use too. The 64-bit x86 file is in the folder `bin/x64`, the arm64 one in `bin/arm64`. Ship the zip's three
   licence files with it: `LICENCE-MIT.txt`, `LICENSE-LLVM.txt` and `LICENSE-MS.txt`.
 
-If one of the two is missing, the renderer prints a message and skips every draw. Clears still work, and frames are
-still shown.
+If either file is missing, the renderer skips draws that need a new shader. Draws with cached shaders still work,
+as do clears and flips.
 
 A port should also switch on ps3recomp's page-write watch, which notices when something writes to the PS3's memory. To
 switch it on, set the environment variable `PS3RECOMP_VM_WRITE_WATCH` to `1` before the game starts. Without the
@@ -167,7 +167,7 @@ PS3 toolkit builds on ps3recomp.
 You need CMake 3.20 or newer, a C compiler, Git and an internet connection. The first time you run CMake, it downloads
 SDL3. For the tests, it also downloads stb and, on Windows, DXC. It always takes the same DXC release, and stops if the
 file is not the expected one. You don't have to install a shader compiler to build: the renderer's own shaders are in
-the repository, already compiled. DXC is needed only when something is drawn with a game's shaders.
+the repository, already compiled. DXC is needed to compile uncached programs.
 
 The build makes the renderer, the helper program `brr_shader_compiler` and the tests. If you turn the tests off with
 `-DBRR_BUILD_TESTS=OFF`, it still makes the helper. From the repository folder, run:

@@ -176,6 +176,7 @@ static void open_renderer(void)
     memset(g_mem, 0, sizeof g_mem);
     d.headless = 1;
     d.capture_path = g_capture;
+    d.shader_cache_dir = "";
     d.guest = guest;
     r = brr_create(&d);
     if (!r) {

@@ -97,6 +97,7 @@ static brr* make(int watch_mode)
     memset(&d, 0, sizeof d);
     d.headless = 1;
     d.capture_path = g_capture;
+    d.shader_cache_dir = "";
     d.guest = guest;
     if (watch_mode) {
         d.watch = watch;

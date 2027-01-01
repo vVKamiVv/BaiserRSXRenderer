@@ -74,6 +74,9 @@ enum {
  * NV_vertex_program2 and NV_fragment_program2. A large draw at the limit can still take seconds. */
 #define BRR_HLSL_MAX_STEPS 65536u
 
+/* The disk cache must check the same bindings and refusals without generating shader text. */
+int brr_hlsl_layout(brr_hlsl* out, const brr_prog* p);
+
 /* Vertex inputs v[n] arrive as attribute location n. Both stages declare the same 15 varyings, so any vertex shader
  * goes with any fragment shader. On error *out is zeroed. */
 int brr_hlsl_emit(brr_hlsl* out, const brr_prog* p, const brr_hlsl_key* key, const brr_hlsl_policy* policy);

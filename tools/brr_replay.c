@@ -108,6 +108,7 @@ static int replay(const char* path, int window, frame* out)
     d.guest = mem_get;
     d.guest_user = &mem;
     d.capture_path = ""; /* never record a replay, whatever BRR_CAPTURE says */
+    d.shader_cache_dir = "";
     brr* r = brr_create(&d);
     if (!r) {
         brr_capture_read_close(&rd);

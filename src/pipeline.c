@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "pipeline.h"
 #include "dxc.h"
+#include "shader_cache.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -34,7 +35,8 @@ typedef struct pipeline_entry {
 struct brr_pipelines {
     SDL_GPUDevice* dev;
     int spirv;
-    int dxc_failed; /* said once; every new shader fails */
+    int dxc_failed;
+    const char* cache_dir;
     brr_dxc* dxc;
     shader_entry* shaders[BUCKETS];
     pipeline_entry* pipelines[BUCKETS];
@@ -43,7 +45,13 @@ struct brr_pipelines {
     uint32_t max_pipelines, max_shader_bytes;
     uint32_t nshaders, npipelines, shader_bytes;
     uint32_t shader_misses, pipeline_misses;
+    uint32_t disk_hits, dxc_opens;
 };
+
+void brr_pipelines_set_cache_dir(brr_pipelines* c, const char* dir)
+{
+    c->cache_dir = dir;
+}
 
 void brr_pipelines_set_limits(brr_pipelines* c, uint32_t max_pipelines, uint32_t max_shader_bytes)
 {
@@ -58,6 +66,8 @@ void brr_pipelines_stats_get(const brr_pipelines* c, brr_pipelines_stats* out)
     out->shader_bytes = c->shader_bytes;
     out->shader_misses = c->shader_misses;
     out->pipeline_misses = c->pipeline_misses;
+    out->disk_hits = c->disk_hits;
+    out->dxc_opens = c->dxc_opens;
 }
 
 brr_pipelines* brr_pipelines_open(SDL_GPUDevice* dev)
@@ -216,35 +226,78 @@ static void narrow(brr_hlsl_key* k, const brr_prog* p, const brr_hlsl_key* key)
     if (p->inputs >> FP_FOGC & 1) k->fog_mode = key->fog_mode;
 }
 
-/* The compiled shader, or NULL with the reason in *why. */
-static SDL_GPUShader* compile(brr_pipelines* c, const brr_prog* p, const brr_hlsl_key* key, brr_shader* sh,
-                              const char** why)
+static void skipped(const brr_prog* p, const char* why)
 {
-    static const char* const emit_errors[] = {"it uses something no shader can be written for yet", "it is too long",
-                                              "out of memory"};
-    brr_hlsl h;
-    const int e = brr_hlsl_emit(&h, p, key, &brr_hlsl_policy_default);
-    if (e) {
-        *why = emit_errors[-e - 1];
-        return NULL;
-    }
-    sh->nsampler = h.nsampler;
-    sh->nuniform = h.nuniform;
-    memcpy(sh->unit, h.unit, sizeof sh->unit);
+    fprintf(stderr, "[brr] draws with %s program %016llx are skipped: %s\n",
+            p->stage == BRR_VERTEX ? "vertex" : "fragment", (unsigned long long)p->id, why);
+}
+
+static void create_shader(brr_pipelines* c, const brr_prog* p, brr_shader* sh, const brr_hlsl* h,
+                          const void* code, size_t size)
+{
     SDL_GPUShaderCreateInfo ci;
     SDL_zero(ci);
     ci.entrypoint = "main";
     ci.format = c->spirv ? SDL_GPU_SHADERFORMAT_SPIRV : SDL_GPU_SHADERFORMAT_DXIL;
     ci.stage = p->stage == BRR_VERTEX ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
-    ci.num_samplers = h.nsampler;
-    ci.num_uniform_buffers = h.nuniform;
-    void* code = brr_dxc_compile(c->dxc, p->stage, c->spirv, h.text, h.len, &ci.code_size);
+    ci.num_samplers = h->nsampler;
+    ci.num_uniform_buffers = h->nuniform;
     ci.code = code;
-    SDL_GPUShader* gpu = code ? SDL_CreateGPUShader(c->dev, &ci) : NULL;
-    *why = SDL_GetError();
-    SDL_free(code);
+    ci.code_size = size;
+    sh->gpu = SDL_CreateGPUShader(c->dev, &ci);
+    if (!sh->gpu) return;
+    sh->nsampler = h->nsampler;
+    sh->nuniform = h->nuniform;
+    memcpy(sh->unit, h->unit, sizeof sh->unit);
+}
+
+static void load_shader(brr_pipelines* c, const brr_prog* p, shader_entry* e, const brr_cache_key* key)
+{
+    static const char refused[] = "it uses something no shader can be written for yet";
+    static const char too_long[] = "it is too long";
+    brr_hlsl h;
+    void* code;
+    size_t size;
+    const brr_cache_status hit = brr_cache_load(key, p, &h, &code, &size);
+    if (hit == BRR_CACHE_HIT_OK) {
+        create_shader(c, p, &e->sh, &h, code, size);
+        SDL_free(code);
+        if (e->sh.gpu) {
+            c->disk_hits++;
+            return;
+        }
+        /* The driver may reject cached code. Only a successful replacement can overwrite it. */
+    } else if (hit != BRR_CACHE_MISS) {
+        c->disk_hits++;
+        skipped(p, hit == BRR_CACHE_HIT_REFUSED ? refused : too_long);
+        return;
+    }
+
+    const int result = brr_hlsl_emit(&h, p, &e->key, &brr_hlsl_policy_default);
+    if (result == BRR_HLSL_REFUSED || result == BRR_HLSL_TOO_LONG) {
+        skipped(p, result == BRR_HLSL_REFUSED ? refused : too_long);
+        const brr_cache_status status = result == BRR_HLSL_REFUSED ? BRR_CACHE_HIT_REFUSED : BRR_CACHE_HIT_TOO_LONG;
+        brr_cache_store(key, status, NULL, NULL, 0);
+        return;
+    }
+    if (result != BRR_HLSL_OK) {
+        skipped(p, "out of memory");
+        return;
+    }
+    if (!c->dxc && !c->dxc_failed) {
+        c->dxc_opens++;
+        c->dxc = brr_dxc_open(BRR_DXC_LIMIT_MS);
+        c->dxc_failed = !c->dxc;
+        if (!c->dxc) fprintf(stderr, "[brr] cannot compile uncached shaders: %s\n", SDL_GetError());
+    }
+    if (c->dxc) {
+        code = brr_dxc_compile(c->dxc, p->stage, c->spirv, h.text, h.len, &size);
+        if (code) create_shader(c, p, &e->sh, &h, code, size);
+        if (e->sh.gpu) brr_cache_store(key, BRR_CACHE_HIT_OK, &h, code, size);
+        else skipped(p, SDL_GetError());
+        SDL_free(code);
+    }
     brr_hlsl_free(&h);
-    return gpu;
 }
 
 const brr_shader* brr_shader_get(brr_pipelines* c, const brr_prog* p, const brr_hlsl_key* key)
@@ -260,11 +313,6 @@ const brr_shader* brr_shader_get(brr_pipelines* c, const brr_prog* p, const brr_
         }
 
     c->shader_misses++;
-    if (!c->dxc && !c->dxc_failed) {
-        c->dxc = brr_dxc_open(BRR_DXC_LIMIT_MS);
-        c->dxc_failed = !c->dxc;
-        if (!c->dxc) fprintf(stderr, "[brr] nothing can be drawn without the shader compiler: %s\n", SDL_GetError());
-    }
     shader_entry* e = SDL_calloc(1, sizeof *e);
     uint32_t* canon = e ? SDL_malloc(p->ncanon * sizeof *canon) : NULL;
     if (!canon) {
@@ -278,13 +326,10 @@ const brr_shader* brr_shader_get(brr_pipelines* c, const brr_prog* p, const brr_
     e->canon = canon;
     memcpy(&e->key, &k, sizeof k);
     e->sh.inputs = p->inputs;
-    if (c->dxc) {
-        const char* why;
-        e->sh.gpu = compile(c, p, &k, &e->sh, &why);
-        if (!e->sh.gpu)
-            fprintf(stderr, "[brr] draws with %s program %016llx are skipped: %s\n",
-                    p->stage == BRR_VERTEX ? "vertex" : "fragment", (unsigned long long)p->id, why);
-    }
+    brr_cache_key disk;
+    brr_cache_key_init(&disk, c->cache_dir, c->spirv, p, &k);
+    load_shader(c, p, e, &disk);
+    brr_cache_key_free(&disk);
     e->next = *head;
     *head = e;
     promote_shader(c, e);

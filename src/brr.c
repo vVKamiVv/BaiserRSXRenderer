@@ -108,10 +108,12 @@ typedef struct batch {
     uint32_t first, count;
 } batch;
 
+typedef enum vertex_source { VERTS_NONE, VERTS_ARRAYS, VERTS_INDEXED, VERTS_INLINE, VERTS_IMMEDIATE } vertex_source;
+
 /* What the open VERTEX_BEGIN_END has been given, drawn at its end. */
 typedef struct vertex_list {
     uint32_t prim;
-    enum { VERTS_NONE, VERTS_ARRAYS, VERTS_INDEXED, VERTS_INLINE, VERTS_IMMEDIATE } source;
+    vertex_source source;
     int failed; /* too many, or out of memory: the draw is skipped */
     batch* batches;
     uint32_t nbatches, batch_cap;
@@ -161,6 +163,7 @@ struct brr {
 
     vertex_list verts;
     brr_pipelines* pipelines; /* made at the first draw */
+    char* shader_cache_dir;
     SDL_GPUTexture* white;    /* 1x1, for textures that are not done yet */
     /* The vertices and indices of the open command buffer's draws, written at geo_map and uploaded before it runs. */
     SDL_GPUCommandBuffer* geo_cmd;
@@ -2053,7 +2056,7 @@ static void on_begin(void* user, const rsx_dispatch* rsx, u32 prim)
 }
 
 /* A draw takes its vertices from one source: when the game mixes them, only the last one's count. */
-static vertex_list* vertices_from(brr* r, int source)
+static vertex_list* vertices_from(brr* r, vertex_source source)
 {
     vertex_list* v = &r->verts;
     if (v->source != source) v->nbatches = v->nimm = 0;
@@ -2061,7 +2064,7 @@ static vertex_list* vertices_from(brr* r, int source)
     return v;
 }
 
-static void add_batch(brr* r, int source, uint32_t first, uint32_t count)
+static void add_batch(brr* r, vertex_source source, uint32_t first, uint32_t count)
 {
     vertex_list* v = vertices_from(r, source);
     batch* last = v->nbatches ? &v->batches[v->nbatches - 1] : NULL;
@@ -2508,8 +2511,11 @@ static void draw(brr* r, const rsx_dispatch* rsx, const brr_prog* vp, const brr_
 
     brr_hlsl_key hk;
     shader_key(&hk, rsx, ncolor);
-    if (!r->pipelines) r->pipelines = brr_pipelines_open(r->dev);
-    if (!r->pipelines) return;
+    if (!r->pipelines) {
+        r->pipelines = brr_pipelines_open(r->dev);
+        if (!r->pipelines) return;
+        brr_pipelines_set_cache_dir(r->pipelines, r->shader_cache_dir);
+    }
     brr_pipelines_trim(r->pipelines);
     key.vs = brr_shader_get(r->pipelines, vp, &hk);
     key.fs = brr_shader_get(r->pipelines, fp, &hk);
@@ -2833,6 +2839,8 @@ brr* brr_create(const brr_desc* desc)
         }
     }
 
+    const char* dir = desc->shader_cache_dir ? desc->shader_cache_dir : SDL_getenv("BRR_SHADER_CACHE");
+    if (dir && *dir) r->shader_cache_dir = SDL_strdup(dir);
     const char* cap = desc->capture_path ? desc->capture_path : SDL_getenv("BRR_CAPTURE");
     if (cap && *cap) {
         r->cap = brr_capture_open(cap);
@@ -2887,6 +2895,7 @@ void brr_destroy(brr* r)
         SDL_DestroyGPUDevice(r->dev);
     }
     if (r->win) SDL_DestroyWindow(r->win);
+    SDL_free(r->shader_cache_dir);
     if (r->sdl_video) SDL_QuitSubSystem(SDL_INIT_VIDEO);
     brr_capture_close(r->cap);
     free(r->verts.batches);

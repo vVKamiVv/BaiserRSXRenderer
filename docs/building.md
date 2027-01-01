@@ -22,8 +22,8 @@ API. On Metal, it skips draws and depth and stencil clears so far. In a recompil
     folder that the tests run from.
 
 You don't have to install a shader compiler to build: the renderer's own shaders are committed, already compiled, in
-`src/shaders/shaders.h` (see "Rebuilding the renderer's shaders"). Drawing with a game's shader programs needs DXC at
-run time (see "From a program to a host shader").
+`src/shaders/shaders.h` (see "Rebuilding the renderer's shaders"). Compiling a game's uncached shader programs needs
+DXC at run time (see "From a program to a host shader").
 
 The build is tested on Windows with Visual Studio (MSVC) and with `clang-cl` + Ninja.
 
@@ -280,6 +280,9 @@ The standalone test suite runs these CTest cases (each `scene_*` test writes its
   - each of the nine `brr_hlsl_policy` fields, set both ways;
   - the limits: 768 inline constants, 65536 instructions run by one vertex or pixel, and eight nested calls.
 
+  The disk cache test reloads both shaders and a refusal without opening DXC. It draws a pixel with a changed
+  inline constant and checks that damaged, incompatible or rejected entries are replaced.
+
   The other checks draw nothing:
   - the emitter must refuse an input that does not exist, an op of unknown meaning, a `BRK` (break) outside a loop, a
     jump through the address register, 1633 instructions, and 769 inline constants;
@@ -533,12 +536,12 @@ Drawing needs the watch for speed, because every draw checks each of its targets
 `1280x720` target takes about 0.5 ms, so a thousand draws into such a target take about half a second for the checks
 alone.
 
-## Current status (step 1, the first five parts of step 2 and the first three parts of step 3)
+## Current status
 
 Step 1 ("Skeleton" in [docs/plan.md](plan.md)), the first five parts of step 2 ("Render targets and memory": colour
 targets, depth and stencil targets, swizzled render targets, `NV0039` copies and subchannel bindings, then tiled main
-memory) and the first three parts of step 3 ("Shaders": the program decoders, the HLSL emitter and the DXC helper, then
-drawing) implement the following.
+memory) and the completed parts of step 3 (the program decoders, HLSL emitter, DXC helper, drawing and shader disk
+cache) implement the following.
 
 - FIFO subchannel tracking via `SET_OBJECT` (method 0) across all eight subchannels, starting from the default
   bindings of `libgcm` (the PS3's low-level RSX graphics library; see "Subchannel bindings and NV0039 copies").
@@ -564,7 +567,7 @@ drawing) implement the following.
   programs").
 - An emitter that writes a decoded program as HLSL (Direct3D's shader language), and a helper program
   (`brr_shader_compiler`) that runs DXC to compile the HLSL for Direct3D 12 or Vulkan with a per-compile time limit.
-  Draws use both the first time a program needs a shader (see "From a program to a host shader").
+  Draws can reuse compiled shaders across runs with the optional disk cache (see "Shaders and pipelines").
 
 ### Render targets and guest memory
 
@@ -980,7 +983,7 @@ of every draw, with the default policy (see "Drawing").
 #### From a program to a host shader
 
 The host GPU can't run RSX microcode. Two pieces of code turn a decoded program into a shader that it can run. A draw
-calls them, through `src/pipeline.c`, the first time it needs a shader (see "Shaders and pipelines").
+calls them through `src/pipeline.c` when it needs an uncached shader (see "Shaders and pipelines").
 
 1. The **emitter**, `brr_hlsl_emit` (`src/hlsl.c`), writes the program as text in **HLSL**, Direct3D's shader language.
 2. The **DXC helper** (`src/dxc.c`, `src/dxc_pipe.h` and `brr_shader_compiler` in `src/shader_compiler.c`) runs
@@ -1033,8 +1036,8 @@ To compile the text with DXC (`src/dxc.h`):
 
 - **Required files.** Both `brr_shader_compiler` (`.exe` on Windows) and `dxcompiler.dll` (`libdxcompiler.so` off
   Windows) must sit beside the running executable. Neither is searched for anywhere else, so a file planted in the
-  working directory or on `PATH` is never run. Without them, the renderer prints
-  `[brr] nothing can be drawn without the shader compiler: ...` once and skips every draw; clears and flips still work.
+  working directory or on `PATH` is never run. If either file is missing, the first attempt to compile prints
+  `[brr] cannot compile uncached shaders: ...` once. Draws with both shaders cached still work, as do clears and flips.
   The build puts both beside the tests on Windows. A port takes `brr_shader_compiler` from the build and
   `dxcompiler.dll` from DXC's GitHub release or the Vulkan SDK (the Windows SDK's copy cannot produce SPIR-V). It should
   ship DXC's three licence files too (see "Credit and copied third-party code" in [docs/plan.md](plan.md)).
@@ -1186,7 +1189,7 @@ At the end of a draw, the renderer:
 2. finds or makes the render targets, and loads what something else wrote into their guest memory (see "Render targets
    and guest memory"). This check runs for each target of every draw, and is slow without ps3recomp's page-write watch
    (see "The page-write watch");
-3. gets a shader for each program, compiling it at its first use (see "Shaders and pipelines");
+3. looks up each shader in memory and on disk, compiling it on a miss (see "Shaders and pipelines");
 4. reads the vertices and indices, and converts them;
 5. gets the pipeline (see "Where the draw state goes"), and records one render pass with one indexed draw.
 
@@ -1333,19 +1336,25 @@ offset reaches the host unchanged, in the host's own units.
 
 - **The shader cache.** A shader is looked up by the program's id, its stage, its canonical stream and the key. Key
   fields that the program does not depend on are left out first, so they make no second shader.
-- **The first use of a program waits.** A program that is not in the cache goes through the emitter, DXC and the
-  graphics driver while the draw, and with it the game's command stream, waits. DXC alone may take up to its 30 s limit.
-  The interpreter shader and the disk cache of step 3 are to remove the wait.
+- **The disk cache is optional.** Set `BRR_SHADER_CACHE` to a private directory to reuse shaders across runs.
+  A non-empty `brr_desc.shader_cache_dir` overrides the environment. `NULL` uses the variable if non-empty and
+  otherwise leaves caching off. `""` always disables disk caching. Replays and renderer tests ignore the variable.
+  The renderer creates the directory on the first write. Use a trusted directory because the checksum detects
+  accidental damage but cannot authenticate shader code.
+- **The first use of an uncached program waits.** The draw waits for the emitter, DXC and the graphics driver.
+  DXC alone may take up to its 30 s limit. A matching `.brrsc` file skips emission and DXC, but the driver still has
+  to create the shader. DXIL and SPIR-V have separate entries. Changing inline constants reuses the same shader.
+  If the file is damaged, incompatible or rejected by the driver, the renderer tries to compile a replacement.
 - **When a shader can't be made.** This happens when the emitter refuses the program, DXC fails or runs out of time, or
   the driver refuses the shader. The renderer prints `[brr] draws with vertex program <id> are skipped: <reason>` (or
-  `fragment program`) once for each program and key, keeps the failure in the cache, and skips every draw that needs the
-  shader.
+  `fragment program`) once for each program and key in memory and skips draws that need it. Only programs the
+  emitter refuses as unsupported or too long leave a failure on disk. Compiler, memory and driver failures do not.
 - **The pipeline cache.** A pipeline is looked up by its shaders, its state and the formats of its targets. If one can't
   be made, the renderer prints `[brr] draws with one pipeline are skipped: <reason>` once for that pipeline.
 - **When too much is kept.** Before the next draw, if the shader cache exceeds 128 MiB, the renderer drops the least
   recently used shaders and every pipeline that uses them. If more than 4096 pipelines remain, it drops the least
   recently used pipelines. Each shader counts as the size of its program's canonical stream plus 16 KiB for what the
-  driver may keep. A draw that needs a dropped entry creates it again, retrying any cached failure.
+  driver may keep. A draw that needs a dropped shader checks the disk cache again. These limits apply only to memory.
 
 #### Limits of a draw
 
@@ -1381,7 +1390,7 @@ no message:
 - Clears of only some colour channels.
 - Textures. Each one reads as white, in both shader stages (step 4 in "Order of the work" in [docs/plan.md](plan.md)).
 - Occlusion queries.
-- The interpreter shader and the disk cache. Without them, a new program makes the game wait for DXC (see "Shaders and
+- The interpreter shader. A program missing from both caches still makes the game wait for DXC (see "Shaders and
   pipelines").
 - Draws to `B8` and `G8B8` colour surfaces and to 24-bit float depth surfaces. They are skipped.
 - Indices sent through the command stream (`ARRAY_ELEMENT16` and `ARRAY_ELEMENT32`). The vendored register file does not

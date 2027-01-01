@@ -42,6 +42,9 @@ typedef struct brr_desc {
     /* Record every hook call and every guest-memory read to this file (brr/capture.h), or NULL. When NULL, the
      * BRR_CAPTURE environment variable is used instead, if it is set. */
     const char* capture_path;
+    /* Cache compiled shaders and deterministic emitter refusals in this directory. NULL uses BRR_SHADER_CACHE
+     * if non-empty. An empty string disables the disk cache even when the variable is set. */
+    const char* shader_cache_dir;
 } brr_desc;
 
 /* NULL on failure, with the reason on stderr. */

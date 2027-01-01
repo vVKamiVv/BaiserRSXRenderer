@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Shader disk cache.** Set `BRR_SHADER_CACHE` or `brr_desc.shader_cache_dir` to reuse compiled shaders and
+  deterministic emitter refusals across runs. Draws with cached shaders can run without DXC.
 - The repository: licence, README and plan.
 - Plan: the design from the research step. It covers the hook-table patches for ps3recomp, SDL3 workarounds,
   correct-by-default memory sync, new shader translators and testing without a game.
@@ -273,7 +275,7 @@
   - shaders and pipelines are made at their first use and kept in memory (`src/pipeline.c`): up to 4096 pipelines and
     128 MiB of programs. The game waits while a new program is compiled. When a shader can't be made, the draws that
     need it are skipped, with one message for each program and key. Without `brr_shader_compiler` and `dxcompiler.dll`,
-    every draw is skipped, with one message; clears and flips still work;
+    only draws that need a new shader are skipped. Clears and flips still work.
   - the renderer waits for the GPU when draws and loads have submitted much more than it has finished, so they can't use
     up GPU memory;
   - known limits: textures read as white. Draws to `B8`, `G8B8` and 24-bit float depth surfaces are skipped, and so is

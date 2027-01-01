@@ -10,12 +10,18 @@
 #include "hlsl.h"
 #include "pipeline.h"
 #include "programs_cgcomp.h"
+#include "shader_cache.h"
 
 #include <SDL3/SDL.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#endif
 
 static int g_failures;
 #define CHECK(cond, ...)                                         \
@@ -206,26 +212,33 @@ static void reset(void)
     g.w = 1.0f;
 }
 
-static SDL_GPUShader* build(const char* name, const brr_prog* p, brr_hlsl* h)
+static brr_shader build(const char* name, const brr_prog* p)
 {
-    const int e = brr_hlsl_emit(h, p, &g.key, &g.pol);
+    brr_shader shader = {0};
+    brr_hlsl h;
+    const int e = brr_hlsl_emit(&h, p, &g.key, &g.pol);
     CHECK(e == BRR_HLSL_OK, "%s: emit gives %d", name, e);
     if (e != BRR_HLSL_OK)
-        return NULL;
+        return shader;
     SDL_GPUShaderCreateInfo ci;
     SDL_zero(ci);
-    void* bin = brr_dxc_compile(g_dxc, p->stage, g_spirv, h->text, h->len, &ci.code_size);
-    CHECK(bin, "%s: %s\n%s", name, SDL_GetError(), h->text);
+    void* bin = brr_dxc_compile(g_dxc, p->stage, g_spirv, h.text, h.len, &ci.code_size);
+    CHECK(bin, "%s: %s\n%s", name, SDL_GetError(), h.text);
     ci.code = bin;
     ci.entrypoint = "main";
     ci.format = g_spirv ? SDL_GPU_SHADERFORMAT_SPIRV : SDL_GPU_SHADERFORMAT_DXIL;
     ci.stage = p->stage == BRR_VERTEX ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
-    ci.num_samplers = h->nsampler;
-    ci.num_uniform_buffers = h->nuniform;
-    SDL_GPUShader* s = bin ? SDL_CreateGPUShader(g_dev, &ci) : NULL;
-    CHECK(s || !bin, "%s: shader: %s", name, SDL_GetError());
+    ci.num_samplers = h.nsampler;
+    ci.num_uniform_buffers = h.nuniform;
+    shader.gpu = bin ? SDL_CreateGPUShader(g_dev, &ci) : NULL;
+    CHECK(shader.gpu || !bin, "%s: shader: %s", name, SDL_GetError());
+    shader.inputs = p->inputs;
+    shader.nuniform = h.nuniform;
+    shader.nsampler = h.nsampler;
+    memcpy(shader.unit, h.unit, sizeof shader.unit);
+    brr_hlsl_free(&h);
     SDL_free(bin);
-    return s;
+    return shader;
 }
 
 static SDL_GPUTexture* texture(SDL_GPUTextureType type, SDL_GPUTextureFormat f, SDL_GPUTextureUsageFlags use,
@@ -257,7 +270,7 @@ static SDL_GPUDepthStencilTargetInfo depth_target(SDL_GPUTexture* t)
 }
 
 /* Samplers get the unit's texture by the key: its dimension, or the depth texture when it compares. */
-static void bind_textures(SDL_GPURenderPass* rp, const brr_hlsl* h, int vertex)
+static void bind_textures(SDL_GPURenderPass* rp, const brr_shader* h, int vertex)
 {
     SDL_GPUTextureSamplerBinding b[16];
     for (uint32_t i = 0; i < h->nsampler; i++) {
@@ -273,16 +286,13 @@ static void bind_textures(SDL_GPURenderPass* rp, const brr_hlsl* h, int vertex)
 }
 
 /* Draws a triangle over SIDE x SIDE targets cleared to -99 and reads pixel (1, 1) of each into g_out. */
-static void draw(const char* name, const brr_prog* vp, const brr_prog* fp)
+static void draw_shaders(const char* name, const brr_prog* fp, const brr_shader* vs, const brr_shader* fs)
 {
     static const float corner[3][2] = {{-1, -1}, {3, -1}, {-1, 3}}; /* counter-clockwise with y up */
     float vb[3][ATTRS][4];
     static float k[BRR_HLSL_FS_CONSTS][4];
-    brr_hlsl hv = {0}, hf = {0};
     memset(g_out, 0x7B, sizeof g_out);
-    SDL_GPUShader *vs = build(name, vp, &hv), *fs = build(name, fp, &hf);
-    if (!vs || !fs)
-        goto done;
+    if (!vs->gpu || !fs->gpu) return;
     for (int i = 0; i < 3; i++) {
         memcpy(vb[i], g.in, sizeof vb[i]);
         const float* p = corner[g.flip ? 2 - i : i];
@@ -302,8 +312,8 @@ static void draw(const char* name, const brr_prog* vp, const brr_prog* fp)
     SDL_zero(pi);
     for (int i = 0; i < 4; i++)
         cd[i].format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
-    pi.vertex_shader = vs;
-    pi.fragment_shader = fs;
+    pi.vertex_shader = vs->gpu;
+    pi.fragment_shader = fs->gpu;
     pi.vertex_input_state = (SDL_GPUVertexInputState){&bd, 1, at, ATTRS};
     pi.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
     pi.target_info.color_target_descriptions = cd;
@@ -316,8 +326,7 @@ static void draw(const char* name, const brr_prog* vp, const brr_prog* fp)
     }
     SDL_GPUGraphicsPipeline* pipe = SDL_CreateGPUGraphicsPipeline(g_dev, &pi);
     CHECK(pipe, "%s: pipeline: %s", name, SDL_GetError());
-    if (!pipe)
-        goto done;
+    if (!pipe) return;
 
     enum { ROW = SIDE * 16, BYTES = ROW * SIDE };
     static SDL_GPUBuffer* buf;
@@ -343,9 +352,9 @@ static void draw(const char* name, const brr_prog* vp, const brr_prog* fp)
     SDL_EndGPUCopyPass(cp);
     SDL_PushGPUVertexUniformData(cb, 0, &g.vs, sizeof g.vs);
     SDL_PushGPUFragmentUniformData(cb, 0, &g.fs, sizeof g.fs);
-    for (uint32_t i = 1; i < hv.nuniform; i++)
+    for (uint32_t i = 1; i < vs->nuniform; i++)
         SDL_PushGPUVertexUniformData(cb, i, g.c[(i - 1) * BRR_HLSL_CBUF], BRR_HLSL_CBUF * 16);
-    for (uint32_t i = 1; i < hf.nuniform; i++)
+    for (uint32_t i = 1; i < fs->nuniform; i++)
         SDL_PushGPUFragmentUniformData(cb, i, k[(i - 1) * BRR_HLSL_CBUF], BRR_HLSL_CBUF * 16);
     SDL_GPUColorTargetInfo ct[4];
     SDL_zero(ct);
@@ -358,8 +367,8 @@ static void draw(const char* name, const brr_prog* vp, const brr_prog* fp)
     SDL_GPURenderPass* rp = SDL_BeginGPURenderPass(cb, ct, g.key.ncolor, g.depth ? &dt : NULL);
     SDL_BindGPUGraphicsPipeline(rp, pipe);
     SDL_BindGPUVertexBuffers(rp, 0, &(SDL_GPUBufferBinding){buf, 0}, 1);
-    bind_textures(rp, &hv, 1);
-    bind_textures(rp, &hf, 0);
+    bind_textures(rp, vs, 1);
+    bind_textures(rp, fs, 0);
     SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
     SDL_EndGPURenderPass(rp);
     cp = SDL_BeginGPUCopyPass(cb);
@@ -375,11 +384,14 @@ static void draw(const char* name, const brr_prog* vp, const brr_prog* fp)
         memcpy(g_out[i], m + i * BYTES + ROW + 16, 16);
     SDL_UnmapGPUTransferBuffer(g_dev, down);
     SDL_ReleaseGPUGraphicsPipeline(g_dev, pipe);
-done:
-    SDL_ReleaseGPUShader(g_dev, vs);
-    SDL_ReleaseGPUShader(g_dev, fs);
-    brr_hlsl_free(&hv);
-    brr_hlsl_free(&hf);
+}
+
+static void draw(const char* name, const brr_prog* vp, const brr_prog* fp)
+{
+    const brr_shader vs = build(name, vp), fs = build(name, fp);
+    draw_shaders(name, fp, &vs, &fs);
+    SDL_ReleaseGPUShader(g_dev, vs.gpu);
+    SDL_ReleaseGPUShader(g_dev, fs.gpu);
 }
 
 static void want(const char* name, int target, float x, float y, float z, float w)
@@ -1396,6 +1408,163 @@ static void test_refusals(void)
     brr_prog_free(&p);
 }
 
+static void check_reload(const char* dir, const brr_prog* fp, uint32_t hits, const char* name)
+{
+    brr_pipelines* c = brr_pipelines_open(g_dev);
+    CHECK(c, "%s: open pipeline cache", name);
+    if (!c) return;
+    brr_pipelines_set_cache_dir(c, dir);
+    const brr_shader* fs = brr_shader_get(c, fp, &g.key);
+    CHECK(fs && fs->gpu && fs->nuniform == 2 && !fs->nsampler, "%s: valid fragment shader", name);
+    brr_pipelines_stats stats;
+    brr_pipelines_stats_get(c, &stats);
+    CHECK(stats.disk_hits == hits && stats.dxc_opens == 1u - hits, "%s: %u hits, %u DXC opens", name,
+          stats.disk_hits, stats.dxc_opens);
+    brr_pipelines_close(c);
+}
+
+static uint64_t cache_hash(const uint8_t* data, size_t size)
+{
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < size; i++)
+        hash = (hash ^ data[i]) * 0x100000001b3ull;
+    return hash;
+}
+
+static void check_damaged_entries(const char* dir, const brr_prog* fp)
+{
+    /* This program only depends on control and the number of targets. */
+    const brr_hlsl_key narrowed = {.control = g.key.control, .ncolor = g.key.ncolor};
+    brr_cache_key key;
+    brr_cache_key_init(&key, dir, g_spirv, fp, &narrowed);
+    const size_t meta = 16 + key.size + 1;
+    size_t size = 0;
+    uint8_t* data = key.path ? SDL_LoadFile(key.path, &size) : NULL;
+    CHECK(data && size > meta + 28, "read the cached fragment shader");
+    if (!data || size <= meta + 28) goto done;
+    uint64_t checksum;
+    memcpy(&checksum, data + 8, sizeof checksum);
+    CHECK(SDL_Swap64LE(checksum) == cache_hash(data + 16, size - 16), "independent checksum matches");
+
+    const struct {
+        const char* name;
+        size_t offset;
+        uint8_t flip;
+    } cases[] = {
+        {"bad checksum", size - 1, 1},
+        {"17 samplers", meta, 17},
+        {"old version", 4, 1},
+        {"wrong uniform count", meta + 4, 1},
+        {"unused texture unit", meta + 8 + 15, 1},
+        {"wrong canonical word under the same filename", meta - 2, 1},
+        {"wrong bytecode length", meta + 24, 1},
+        {"SDL rejects bytecode magic", meta + 28, 1}
+    };
+    for (size_t i = 0; i < SDL_arraysize(cases); i++) {
+        data[cases[i].offset] ^= cases[i].flip;
+        if (i) {
+            uint64_t hash = cache_hash(data + 16, size - 16);
+            hash = SDL_Swap64LE(hash);
+            memcpy(data + 8, &hash, sizeof hash);
+        }
+        CHECK(SDL_SaveFile(key.path, data, size), "write %s", cases[i].name);
+        data[cases[i].offset] ^= cases[i].flip;
+        check_reload(dir, fp, 0, cases[i].name);
+        check_reload(dir, fp, 1, "recompiled shader replaces damaged entry");
+    }
+done:
+    SDL_free(data);
+    brr_cache_key_free(&key);
+}
+
+static void test_shader_disk_cache(void)
+{
+    char dir[96];
+    SDL_snprintf(dir, sizeof dir, "brr-cache-%llx-%llx", (unsigned long long)SDL_GetPerformanceCounter(),
+                 (unsigned long long)SDL_GetCurrentThreadID());
+    /* Cleanup must never enter a pre-existing directory, even if two test processes race. */
+#ifdef _WIN32
+    const int created = _mkdir(dir);
+#else
+    const int created = mkdir(dir, 0700);
+#endif
+    if (created != 0) {
+        CHECK(0, "create a private shader cache");
+        return;
+    }
+
+    reset();
+    store s = {0};
+    code f = {0};
+    brr_prog vp, first, second, refused, too_long;
+    position(&s);
+    vec(&s, 1, O + 1, C, V, V, 4);
+    vend(&s);
+    const int v = brr_vp_decode(&vp, s.w[0], 0, &brr_policy_default);
+    movk(&f, DR(0), 1, 0, 0, 1);
+    const int a = decode_fp(&first, &f);
+    SDL_zero(f);
+    movk(&f, DR(0), 0, 0.5f, 0.75f, 1);
+    const int b = decode_fp(&second, &f);
+    SDL_zero(f);
+    input(mov(&f, DR(0), IN), 15);
+    const int r = decode_fp(&refused, &f);
+    SDL_zero(f);
+    while (f.n <= BRR_HLSL_MAX_INS)
+        mov(&f, DR(0), R(1));
+    const int t = decode_fp(&too_long, &f);
+    CHECK(!v && !a && !b && !r && !t, "disk cache programs decode");
+    if (v || a || b || r || t) goto done;
+
+    for (int warm = 0; warm < 2; warm++) {
+        brr_pipelines* c = brr_pipelines_open(g_dev);
+        CHECK(c, "open disk cache");
+        if (!c) goto done;
+        brr_pipelines_set_cache_dir(c, dir);
+        const brr_shader* bad = brr_shader_get(c, &refused, &g.key);
+        brr_pipelines_stats stats;
+        brr_pipelines_stats_get(c, &stats);
+        CHECK(bad && !bad->gpu && !stats.dxc_opens, "refusal needs no compiler");
+        const brr_shader* vs = brr_shader_get(c, &vp, &g.key);
+        const brr_shader* fs = brr_shader_get(c, warm ? &second : &first, &g.key);
+        CHECK(vs && vs->gpu && vs->nuniform == 3 && vs->inputs == vp.inputs, "vertex shader reads constants");
+        CHECK(fs && fs->gpu && fs->nuniform == 2, "fragment shader reads one inline constant");
+        CHECK(brr_shader_get(c, &first, &g.key) == fs && brr_shader_get(c, &refused, &g.key) == bad,
+              "memory hits include refusals and ignore patched constants");
+        brr_pipelines_stats_get(c, &stats);
+        CHECK(stats.disk_hits == (warm ? 3u : 0u) && stats.dxc_opens == (warm ? 0u : 1u),
+              "warm=%d: %u disk hits, %u DXC opens", warm, stats.disk_hits, stats.dxc_opens);
+        CHECK(stats.nshaders == 3 && stats.shader_misses == 3, "three memory entries");
+        if (warm && vs && vs->gpu && fs && fs->gpu) {
+            draw_shaders("disk cache", &second, vs, fs);
+            want("new inline constant", 0, 0, 0.5f, 0.75f, 1);
+        }
+        const brr_shader* large = brr_shader_get(c, &too_long, &g.key);
+        brr_pipelines_stats_get(c, &stats);
+        CHECK(large && !large->gpu && stats.disk_hits == (warm ? 4u : 0u), "too-long program is cached");
+        brr_pipelines_close(c);
+    }
+    check_damaged_entries(dir, &second);
+
+done:
+    brr_prog_free(&vp);
+    brr_prog_free(&first);
+    brr_prog_free(&second);
+    brr_prog_free(&refused);
+    brr_prog_free(&too_long);
+    int count = 0;
+    char** files = SDL_GlobDirectory(dir, "*.brrsc", 0, &count);
+    CHECK(files && count == 4, "four disk entries and no temporary files, got %d", count);
+    for (int i = 0; files && i < count; i++) {
+        char* path;
+        if (SDL_asprintf(&path, "%s/%s", dir, files[i]) < 0) continue;
+        CHECK(SDL_RemovePath(path), "remove cache file: %s", SDL_GetError());
+        SDL_free(path);
+    }
+    SDL_free(files);
+    CHECK(SDL_RemovePath(dir), "remove cache directory: %s", SDL_GetError());
+}
+
 static void check_pipeline(brr_pipelines* c, const brr_shader* vs, const brr_shader* fs, SDL_GPUCullMode cull)
 {
     brr_pipeline_key key;
@@ -1873,6 +2042,7 @@ int main(void)
     }
     test_refusals();
     test_pipeline_lru();
+    test_shader_disk_cache();
     test_fp_ops();
     test_fp_packs();
     test_fp_results();

@@ -29,6 +29,8 @@ typedef struct brr_pipeline_key {
 
 brr_pipelines* brr_pipelines_open(SDL_GPUDevice* dev);
 void brr_pipelines_close(brr_pipelines* c);
+/* Borrows dir until replaced or closed. NULL and "" disable the disk cache. */
+void brr_pipelines_set_cache_dir(brr_pipelines* c, const char* dir);
 
 /* Call before a draw's first lookup. Trimming evicts the least recently used entries over the limits.
  * Evicting a shader invalidates pointers to it and releases every pipeline that depends on it. */
@@ -37,13 +39,14 @@ void brr_pipelines_trim(brr_pipelines* c);
 typedef struct brr_pipelines_stats {
     uint32_t nshaders, npipelines, shader_bytes;
     uint32_t shader_misses, pipeline_misses;
+    uint32_t disk_hits, dxc_opens;
 } brr_pipelines_stats;
 
 /* Tests can lower either limit. Zero restores that limit's default. */
 void brr_pipelines_set_limits(brr_pipelines* c, uint32_t max_pipelines, uint32_t max_shader_bytes);
 void brr_pipelines_stats_get(const brr_pipelines* c, brr_pipelines_stats* out);
 
-/* The shader for a program, compiled at its first use: the caller waits for that. Fields of `key` the program does not
+/* The shader for a program, loaded or compiled at its first use. Fields of `key` the program does not
  * depend on make no second shader. NULL when memory runs out. */
 const brr_shader* brr_shader_get(brr_pipelines* c, const brr_prog* p, const brr_hlsl_key* key);
 

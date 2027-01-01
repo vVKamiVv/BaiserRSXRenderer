@@ -46,7 +46,8 @@ endif()
 # The renderer. It needs nothing from ps3recomp at link time: everything arrives through the hook table and the
 # guest-memory callback, so the replay host and the tests build without ps3recomp.
 add_library(baiser_rsx STATIC src/brr.c src/capture.c src/surface.c src/program.c src/program_text.c src/vp_decode.c
-                              src/fp_decode.c src/hlsl.c src/dxc.c src/pipeline.c src/state.c src/vertex.c)
+                              src/fp_decode.c src/hlsl.c src/dxc.c src/shader_cache.c src/pipeline.c
+                              src/state.c src/vertex.c)
 target_include_directories(baiser_rsx PUBLIC include)
 target_link_libraries(baiser_rsx PUBLIC SDL3::SDL3-static PRIVATE brr_rsx_dispatch)
 brr_warnings(baiser_rsx)

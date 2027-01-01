@@ -2,9 +2,9 @@
 
 This plan lists what BaiserRSXRenderer is meant to fix in ps3recomp's graphics, how it is to be built, and in what
 order. Step 1 (the skeleton), the first five parts of step 2 (colour targets, depth and stencil targets, swizzled
-render targets, NV0039 memory-to-memory copies and FIFO subchannel bindings, then tiled main memory) and the first
-three parts of step 3 (the shader program decoders, the HLSL emitter and the DXC helper, then drawing) are done; see
-[building.md](building.md) for how to build and test them.
+render targets, NV0039 memory-to-memory copies and FIFO subchannel bindings, then tiled main memory) are done.
+Step 3 now includes the shader program decoders, HLSL emitter, DXC helper, drawing and optional shader disk cache.
+See [building.md](building.md) for how to build and test them.
 
 File references are to ps3recomp at `e85647a` (2026-11-22), under `libs/video/` unless a path says otherwise.
 References under `port/` are to [Project Pyrrhus](https://github.com/undecuple/project-pyrrhus) at `1b95f51`.
@@ -100,7 +100,7 @@ implemented yet" in [building.md](building.md) says what draws do until then:
 | GPU copy between a buffer and a texture | Planned: a compute shader does the copy. |
 | Working copies of depth textures. On Vulkan, SDL3 copies a texture's depth and stencil to and from buffers together, which Vulkan forbids. On Direct3D 12, it copies depth only as whole subresources (here, whole textures), so it can't move a rectangle of a depth target to or from memory, or copy part of one depth texture into another | The renderer's own shaders (`src/shaders`). A clear draws the depth from a uniform and sets the stencil through the stencil reference. A load uploads host depth values and stencil bytes as two textures; one draw writes the depth and sets the stencil to 0, then one draw per stencil bit sets that bit through the stencil write mask. Write-back draws the depth as guest bits into an R32_UINT texture. It reads the stencil back one bit per draw: an EQUAL stencil test passes only where the bit is set, and additive blending adds the bit's value into an R8_UNORM texture. The renderer downloads both and packs them into guest words on the CPU. A depth target that grows is written back and made again from guest memory, at the larger width and the larger height of its old and new sizes. Tested on Direct3D 12 and Vulkan: in the `memory` test, 65536 Z24S8 depth values, every Z16 depth value and every stencil value come back exact; in a one-off run, all 2^24 Z24S8 depth values, unorm and float. |
 | The base vertex in the shader's vertex ID | Planned (step 5): the base vertex is passed in a uniform, and draws use a first vertex of 0. Until then, no translated shader uses the vertex ID: the CPU writes the vertices in the order that the draw names them. |
-| A pipeline cache | The renderer keeps the shaders and pipelines it has made while it runs (`src/pipeline.c`). Planned: a disk cache of the translated shader bytecode, and creating the pipelines a game needs at start-up. |
+| A pipeline cache | Pipelines stay in memory. Creating them at start-up is planned. See "Shaders" below. |
 
 Every RSX surface and texture format has an SDL3 format on Direct3D 12 and Vulkan, with 2x and 4x MSAA. This was
 tested with one GPU vendor's drivers and with the two software devices below. D24S8 falls back to D32S8 where a
@@ -265,12 +265,12 @@ devices, and the occlusion count was exact on both:
   - SDL3 gives each stage four uniform buffers. Buffer 0 holds other values of the draw, which leaves three for
     constants. The 512 vertex constants fill two. A fragment program can have up to 768 inline constants.
     "From a program to a host shader" in [building.md](building.md) lists what each buffer holds.
-- **Compiling never blocks drawing.** Programs compile off the command-buffer thread. Until a program is ready, an
+- **Planned background compilation.** Programs will compile off the command-buffer thread. Until a program is ready, an
   interpreter shader draws with it: one generic shader that runs the program's intermediate form, in a packed
   encoding, rather than its microcode. The interpreter then needs no decoding rules of its own; they all stay in the
   decoder. It must follow the same rules about values (`brr_hlsl_policy`) as the emitter. Otherwise a draw would change
-  when its compiled shader is ready. Compiled shaders go into a disk cache. None of this is built yet: today the draw
-  that first uses a program waits for DXC, and compiled shaders are kept only while the renderer runs.
+  when its compiled shader is ready. Today the optional disk cache lets a draw reuse a compiled shader from a
+  previous run. A draw with an uncached program still waits for DXC.
 
 ### Window and extras
 
@@ -367,12 +367,12 @@ the render targets' contents at the start of the frame.
        `src/pipeline.c`): vertices from arrays, indexed arrays, inline arrays and immediate vertices, converted on the
        CPU and sent as the vertex attributes that the emitted shaders take (step 5 changes that); every primitive, as a
        list; the viewport, clip and depth range; depth and stencil tests, blending, colour masks, culling and depth
-       offset; the uniform buffers; and caches of shaders and pipelines in memory.
+       offset; the uniform buffers; and caches in memory that evict the least recently used shaders and pipelines.
+     - an optional disk cache of compiled shaders and emitter refusals (`src/shader_cache.c`).
    - Left:
-     - the interpreter shader and the disk cache. Until they exist, a new program makes the game wait for DXC;
+     - the interpreter shader. Until it exists, an uncached program makes the game wait for DXC;
      - the draw state, surface formats and details of blending and stencil that draws don't handle yet, and indices
        sent through the command stream. "Not implemented yet" in [building.md](building.md) lists them;
-     - dropping only the shaders and pipelines that were not used lately when too many are kept, instead of all of them;
      - recovery when the graphics driver resets the GPU, which it may do when one draw takes seconds;
      - a structuring pass, which would rewrite a fragment program whose blocks do not nest as nested blocks. The emitter
        refuses such programs until the pass exists.
